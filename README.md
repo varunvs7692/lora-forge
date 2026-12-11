@@ -19,6 +19,8 @@ flowchart LR
 - **LLaMA-style Transformer + KV-Cache** ([`model.py`](src/lora_forge/model.py)): `RMSNorm`, Rotary Position Embeddings (`RoPE`), `CausalSelfAttention` with explicit `past_kv` tensor caching, and `SwiGLU` feed-forward blocks.
 - **LoRA Layer + Exact Merge** ([`lora.py`](src/lora_forge/lora.py)): Freezes base weights, injects trainable rank-$r$ `A` (Kaiming) & `B` (zero-init) matrices into all attention and MLP projections (`q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj`), saves adapter-only checkpoints, and algebraically folds $\Delta W$ into `nn.Linear` (verified equivalent to `< 1e-5` logit tolerance).
 - **Instruction-Masked Trainer** ([`trainer.py`](src/lora_forge/trainer.py)): Masks prompt tokens with `ignore_index=-100` so cross-entropy optimizes strictly over assistant tool-call tokens.
+- **DPO & GRPO (RLVR) Post-Training** ([`post_train.py`](src/lora_forge/post_train.py)): Direct Preference Optimization against a frozen $\pi_{\text{ref}}$ (`beta=0.2`), plus Group Relative Policy Optimization using verifiable JSON/tool programmatic rewards and KL regularization.
+- **Exact Speculative Decoding** ([`speculative.py`](src/lora_forge/speculative.py)): 1-layer draft model proposes $\gamma=4$ tokens verified in a single parallel target forward pass with KV-cache rollback, guaranteeing exact target greedy equivalence.
 - **Dynamic INT8 Quantization & Serving API** ([`quantize.py`](src/lora_forge/quantize.py), [`api.py`](src/lora_forge/api.py)).
 
 ## Measured Benchmark Results (CPU Execution, Seed 42)
@@ -44,6 +46,10 @@ Observed via `python -m lora_forge.cli bench --out BENCHMARK.md` (`313` BPE voca
 1. **Catastrophic Forgetting Affects LoRA Too (`0.0% -> 100.0%` Retention)**: Without general replay examples, both Full FT and LoRA (`10.0%` trainable parameters) achieved `100.0%` tool accuracy while dropping general task retention from `100.0%` to `0.0%`. Mixing replay examples restored `100.0%` general retention alongside `100.0%` JSON tool accuracy.
 2. **INT8 Size vs Small-Matrix Overhead**: Dynamic `qint8` quantization reduced serialized model footprint by **3.09x** (`1543.8 KB -> 499.9 KB`) with **zero accuracy loss** (`100.0%`), while illuminating why dynamic per-token activation quantization is slower on tiny `96-dim` CPU GEMMs (`406.8 -> 142.5 tok/s`) versus large memory-bandwidth-bound models.
 3. **Incremental KV-Cache**: Eliminating redundant key/value recomputation yielded a **1.80x** decode speedup while matching full-recompute logits bit-for-bit in tests.
+4. **DPO, GRPO & Speculative Decoding (`loraforge post-train`)**:
+   - **DPO**: `final_loss=0.2955`, `reward_margin=3.3971`, **`preference_acc=92.9%`**.
+   - **GRPO (RLVR)**: `final_mean_reward=1.0` across 8 policy steps with verifiable JSON+tool rewards.
+   - **Speculative Decoding ($\gamma=4$)**: `acceptance_rate=55.6%`, **`2.33 tokens / target forward pass`** (7 tokens in 3 target passes) with exact output match.
 
 ## Quickstart
 
@@ -52,6 +58,7 @@ cd lora-forge
 ruff check src tests
 mypy src
 pytest -v
-python -m lora_forge.cli bench --out BENCHMARK.md
-python -m lora_forge.cli serve --port 8002
+python run.py bench --out BENCHMARK.md
+python run.py post-train
+python run.py serve --port 8002
 ```
