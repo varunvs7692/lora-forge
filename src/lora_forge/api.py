@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict
 from typing import Any
 
 from fastapi import FastAPI
@@ -14,7 +15,9 @@ from lora_forge.evals import (
     render_experiment_markdown,
     run_lora_experiment,
 )
+from lora_forge.flash_attn import benchmark_flash_attention
 from lora_forge.model import NanoLLM
+from lora_forge.serving_engine import BatchRequest, run_continuous_batch_benchmark
 from lora_forge.tokenizer import BPETokenizer
 
 
@@ -78,6 +81,27 @@ def create_app() -> FastAPI:
         return {
             "report": rep.model_dump(mode="json"),
             "markdown": render_experiment_markdown(rep),
+        }
+
+    @app.get("/api/internals-bench")
+    async def internals_bench() -> dict[str, Any]:
+        active_model: NanoLLM = state["model"]
+        fa = benchmark_flash_attention(seq_len=192, n_heads=4, head_dim=32)
+        sys_prefix = [1, 14, 29, 44, 51, 63, 72, 88]
+        reqs = [
+            BatchRequest("r1", sys_prefix + [11, 12], max_new_tokens=6, arrival_step=0),
+            BatchRequest("r2", sys_prefix + [19, 20, 21], max_new_tokens=22, arrival_step=0),
+            BatchRequest("r3", sys_prefix + [31, 32], max_new_tokens=8, arrival_step=1),
+            BatchRequest("r4", sys_prefix + [41, 42, 43], max_new_tokens=9, arrival_step=2),
+        ]
+        cb = run_continuous_batch_benchmark(
+            active_model,
+            reqs,
+            eos_id=state["tokenizer"].eos_id,
+        )
+        return {
+            "flash_attention": asdict(fa),
+            "continuous_batching": asdict(cb),
         }
 
     return app

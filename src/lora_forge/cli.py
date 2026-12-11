@@ -131,10 +131,70 @@ def hf_lora_cmd(
     console.print(f"[cyan]Model:[/cyan] {res.model_name} ({res.total_params:,} total params)")
     console.print(
         f"[cyan]LoRA Params:[/cyan] {res.trainable_params:,} ({res.trainable_pct}%) | "
-        f"Loss: {res.initial_loss} -> {res.final_loss} in {res.train_sec}s"
+        f"Loss: {res.initial_loss} -> {res.final_loss} in {res.train_sec}s | "
+        f"Unseen Exact: {res.unseen_eval_exact * 100:.1f}%"
     )
     console.print(f"[yellow]Base output:[/yellow] {res.base_output}")
     console.print(f"[green]LoRA merged output:[/green] {res.merged_output}")
+
+
+@app.command("hf-peft")
+def hf_peft_cmd(
+    steps: Annotated[int, typer.Option(help="Mini-batch steps per PEFT method.")] = 10,
+) -> None:
+    """Benchmark Base vs LoRA vs DoRA vs NF4 QLoRA on strictly unseen services."""
+    from lora_forge.hf_lora import run_hf_peft_benchmark
+
+    rows = run_hf_peft_benchmark(steps=steps, eval_limit=6)
+    for row in rows:
+        console.print(
+            f"[cyan]{row.method:14s}[/cyan] "
+            f"params={row.trainable_params:>7,} ({row.trainable_pct:4.2f}%) "
+            f"ram={row.weight_mb:6.2f}MB loss={row.initial_loss:.3f}->{row.final_loss:.3f} "
+            f"unseen_json={row.unseen_json_valid_rate * 100:5.1f}% "
+            f"unseen_exact={row.unseen_exact_match_rate * 100:5.1f}% ({row.train_sec}s)"
+        )
+
+
+@app.command("hf-post-train")
+def hf_post_train_cmd(
+    spec_tokens: Annotated[int, typer.Option(help="Tokens for Self-Speculative HF decode.")] = 20,
+    grpo_steps: Annotated[int, typer.Option(help="GRPO steps on real SmolLM2-135M.")] = 4,
+) -> None:
+    """Run real HF Layer-Skip Self-Speculative Decoding and Verifiable-Reward GRPO."""
+    from lora_forge.hf_post_train import run_hf_grpo_rlvr, run_hf_self_speculative
+
+    spec = run_hf_self_speculative(max_new_tokens=spec_tokens, draft_layers=22, gamma=4)
+    console.print(
+        f"[cyan]HF Self-Speculative ({spec.draft_layers}/{spec.full_layers} layers):[/cyan] {spec}"
+    )
+    grpo = run_hf_grpo_rlvr(steps=grpo_steps, group_size=3)
+    console.print(f"[green]HF GRPO (RLVR):[/green] {grpo}")
+
+
+@app.command("flash-serve")
+def flash_serve_cmd() -> None:
+    """Benchmark Online-Softmax FlashAttention-2 and Iteration-Level Continuous Batching."""
+    import torch
+
+    from lora_forge.flash_attn import benchmark_flash_attention
+    from lora_forge.model import ModelConfig, NanoLLM
+    from lora_forge.serving_engine import BatchRequest, run_continuous_batch_benchmark
+
+    fa = benchmark_flash_attention(seq_len=256, n_heads=4, head_dim=32)
+    console.print(f"[cyan]FlashAttention-2 Online Softmax:[/cyan] {fa}")
+
+    torch.manual_seed(42)
+    m = NanoLLM(ModelConfig(vocab_size=256, d_model=96, n_heads=4, n_layers=2, d_ff=192))
+    sys_prefix = [1, 14, 29, 44, 51, 63, 72, 88]
+    reqs = [
+        BatchRequest("r1", sys_prefix + [11, 12], max_new_tokens=6, arrival_step=0),
+        BatchRequest("r2", sys_prefix + [19, 20, 21], max_new_tokens=24, arrival_step=0),
+        BatchRequest("r3", sys_prefix + [31, 32], max_new_tokens=8, arrival_step=1),
+        BatchRequest("r4", sys_prefix + [41, 42, 43], max_new_tokens=10, arrival_step=2),
+    ]
+    cb = run_continuous_batch_benchmark(m, reqs)
+    console.print(f"[green]Continuous Batching + Prefix Cache:[/green] {cb}")
 
 
 @app.command()

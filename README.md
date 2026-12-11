@@ -24,6 +24,10 @@ flowchart LR
 - **GQA & Paged KV-Cache Allocator** ([`paged_kv.py`](src/lora_forge/paged_kv.py)): Grouped-Query Attention (`n_heads=8, n_kv_heads=2`) paired with vLLM-style physical block page tables eliminating contiguous KV pre-allocation waste.
 - **Sparse Mixture-of-Experts (MoE)** ([`moe.py`](src/lora_forge/moe.py)): Token-choice Top-2 gating layer with Switch Transformer load-balancing auxiliary loss and utilization diagnostics.
 - **Real HuggingFace Pretrained `SmolLM2-135M-Instruct` LoRA (`hf-lora`)** ([`hf_lora.py`](src/lora_forge/hf_lora.py)): Injects custom `LoRALinear` adapters directly into `HuggingFaceTB/SmolLM2-135M-Instruct` (`134,975,808` params, `0.34%` trainable LoRA params), trains on structured tool-calling outputs, merges weights in-place back into base `nn.Linear` layers, and compares base vs merged generations.
+- **FlashAttention-2 Online-Softmax Kernel (`flash-serve`)** ([`flash_attn.py`](src/lora_forge/flash_attn.py)): Tiled Q/KV block loop computing exact online softmax (`m_i`, `l_i`, `O_i`) without materializing the $O(N^2)$ attention matrix (`3.576e-7` max diff vs PyTorch SDPA, `64.0x` buffer reduction at `seq_len=256`).
+- **Iteration-Level Continuous Batching & Prefix KV-Cache** ([`serving_engine.py`](src/lora_forge/serving_engine.py)): Dynamic mid-batch admission on EOS + hashed prefix block cache eliminating `55.71%` padding overhead (`2.26x` fewer token forward ops, `75.0%` prefix cache hit rate).
+- **DoRA (ICML 2024) & Real 4-Bit NF4 QLoRA + Unseen Eval Split** ([`dora_qlora.py`](src/lora_forge/dora_qlora.py), [`hf_lora.py`](src/lora_forge/hf_lora.py)): Weight-Decomposed Low-Rank Adaptation (`DoRALinear`) + frozen packed uint8 `NF4QLoRALinear` evaluated on a zero-overlap 20-train / 8-unseen microservice JSON extraction benchmark (`base 0% -> 100%` unseen JSON valid, `66.7%` unseen exact match, `427.88 MB` NF4 QLoRA RAM vs `514.89 MB` LoRA).
+- **HF Layer-Skip Self-Speculative Decoding & Verifiable-Reward GRPO** ([`hf_post_train.py`](src/lora_forge/hf_post_train.py)): `22/30`-layer early-exit drafting on real `SmolLM2-135M-Instruct` (`4.0 tokens / target forward pass`, `100%` exact greedy match) + live HF policy-gradient GRPO loop against frozen reference logits.
 - **4-Bit NormalFloat (`NF4`) Block-Wise Quantization** ([`nf4.py`](src/lora_forge/nf4.py)): Exact 16-level Dettmers NF4 quantile codebook, nibble packing into `uint8`, and FP16 block absmax rescaling implemented from scratch.
 - **Dynamic INT8 Quantization & Serving API** ([`quantize.py`](src/lora_forge/quantize.py), [`api.py`](src/lora_forge/api.py)).
 
@@ -54,15 +58,24 @@ Observed via `python -m lora_forge.cli bench --out BENCHMARK.md` (`313` BPE voca
    - **DPO**: `final_loss=0.2955`, `reward_margin=3.3971`, **`preference_acc=92.9%`**.
    - **GRPO (RLVR)**: `final_mean_reward=1.0` across 8 policy steps with verifiable JSON+tool rewards.
    - **Speculative Decoding ($\gamma=4$)**: `acceptance_rate=55.6%`, **`2.33 tokens / target forward pass`** (7 tokens in 3 target passes) with exact output match.
-5. **Architecture Internals (`loraforge arch-bench`, 11/11 tests passing)**:
+5. **Architecture Internals (`loraforge arch-bench`, 15/15 tests passing)**:
    - **GQA + Paged KV-Cache**: **4.0x** KV-head projection reduction + **12.8x** paged memory savings (`10,240 B` vs `131,072 B` contiguous max, `10.0%` fragmentation).
    - **Sparse Top-2 MoE**: `aux_loss=1.00282`, balanced expert routing `[0.2917, 0.25, 0.2083, 0.25]` (`1.4x` max/min ratio).
    - **4-Bit NF4 Block Quantization**: **7.11x** compression (`1,048,576 B -> 147,456 B`) at **`0.996166` cosine similarity** (`RMSE=0.001749`).
 
-6. **Real Pretrained `HuggingFaceTB/SmolLM2-135M-Instruct` LoRA (`python run.py hf-lora --steps 6`)**:
-   - **Parameter Efficiency:** **460,800** trainable LoRA parameters out of **134,975,808** (**0.34%**)
-   - **Training Loss:** Drops from **`3.45`** to **`0.0324`** in **`13.93s`** (CPU `float32`)
-   - **Generation After Merge:** Base outputs unstructured prose (`The auth-svc service is a service`); merged LoRA emits exact JSON `{"tool":"search_logs","svc":"auth-svc","lvl":"error"}`
+6. **FlashAttention-2, Continuous Batching & Held-Out `SmolLM2-135M` PEFT Ablation (`hf-peft --steps 20`, `flash-serve`, `hf-post-train`)**:
+   - **FlashAttention-2 (`seq=256, B_q=B_kv=32`)**: `max_abs_diff = 3.576e-7` vs `F.scaled_dot_product_attention`, **64.0x** attention work buffer reduction (`2,097,152 B -> 32,768 B`).
+   - **Continuous Batching + Prefix Cache (`4` staggered requests)**: **`75.0%` prefix hit rate** (`24` prefix tokens reused), **`55.71%` padding waste eliminated** (`140 -> 62` token ops, **`2.26x`** fewer forward ops).
+   - **Held-Out Generalization on Unseen Microservices (`SmolLM2-135M-Instruct`, 20 steps):**
+
+| PEFT Method | Trainable Params | Weight RAM | Loss Drop | Unseen JSON Valid | Unseen Exact Match | Train (s) |
+|---|---:|---:|---:|---:|---:|---:|
+| Base Zero-Shot | 0 (0.00%) | 513.13 MB | — | 0.0% | 0.0% | 0.00 |
+| Custom `LoRALinear` (`r=4`) | 460,800 (0.34%) | 514.89 MB | 3.592 -> 0.159 | **100.0%** | **66.7%** | 23.76 |
+| Custom `DoRALinear` (ICML 2024) | 506,880 (0.38%) | 515.07 MB | 3.592 -> 0.170 | **100.0%** | **66.7%** | 33.22 |
+| Custom `NF4QLoRALinear` (4-bit) | 460,800 (0.42%) | **427.88 MB** | 3.647 -> **0.108** | **100.0%** | **66.7%** | **21.23** |
+
+   - **HF Layer-Skip Self-Speculative (`22/30` layers, $\gamma=4$)**: `16` tokens generated in **`4` target forward passes** (`4.0 tok/pass`, `100.0%` exact greedy match with 30-layer target).
 
 ## Quickstart
 
@@ -72,8 +85,9 @@ ruff check src tests
 mypy src
 pytest -v
 python run.py bench --out BENCHMARK.md
-python run.py post-train
+python run.py flash-serve
+python run.py hf-peft --steps 20
+python run.py hf-post-train --spec-tokens 16 --grpo-steps 4
 python run.py arch-bench
-python run.py hf-lora --steps 6
 python run.py serve --port 8002
 ```
