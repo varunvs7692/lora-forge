@@ -88,6 +88,37 @@ def post_train(
     console.print(f"[green]Speculative Decoding:[/green] {spec}")
 
 
+@app.command("arch-bench")
+def arch_bench() -> None:
+    """Benchmark GQA, Paged KV-Cache, Sparse MoE routing, and 4-bit NF4 quantization."""
+    import torch
+    import torch.nn as nn
+
+    from lora_forge.moe import SparseMoELayer
+    from lora_forge.nf4 import benchmark_nf4_layer
+    from lora_forge.paged_kv import GroupedQueryAttention, PagedKVCache
+
+    torch.manual_seed(42)
+    gqa = GroupedQueryAttention(d_model=128, n_heads=8, n_kv_heads=2, max_seq_len=512)
+    x = torch.randn(1, 36, 128)
+    _, (k, v) = gqa(x)
+    paged = PagedKVCache(num_layers=1, num_blocks=32, block_size=8, n_kv_heads=2, head_dim=16)
+    paged.append_kv("req_demo", layer_idx=0, k_new=k[0], v_new=v[0])
+    kv_stats = paged.stats("req_demo", max_seq_len=512)
+
+    moe = SparseMoELayer(d_model=128, d_ff=256, num_experts=4, top_k=2)
+    _, _, moe_stats = moe(x)
+
+    lin = nn.Linear(512, 512, bias=False)
+    nn.init.normal_(lin.weight, mean=0.0, std=0.02)
+    nf4_stats = benchmark_nf4_layer(lin, block_size=32)
+
+    console.print(f"[cyan]GQA KV Reduction:[/cyan] {gqa.kv_memory_reduction_factor()}x")
+    console.print(f"[cyan]Paged KV-Cache:[/cyan] {kv_stats}")
+    console.print(f"[cyan]Sparse MoE Routing:[/cyan] {moe_stats}")
+    console.print(f"[green]QLoRA NF4 (4-bit):[/green] {nf4_stats}")
+
+
 @app.command()
 def serve(
     host: Annotated[str, typer.Option(help="Bind host.")] = "127.0.0.1",

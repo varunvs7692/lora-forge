@@ -21,6 +21,9 @@ flowchart LR
 - **Instruction-Masked Trainer** ([`trainer.py`](src/lora_forge/trainer.py)): Masks prompt tokens with `ignore_index=-100` so cross-entropy optimizes strictly over assistant tool-call tokens.
 - **DPO & GRPO (RLVR) Post-Training** ([`post_train.py`](src/lora_forge/post_train.py)): Direct Preference Optimization against a frozen $\pi_{\text{ref}}$ (`beta=0.2`), plus Group Relative Policy Optimization using verifiable JSON/tool programmatic rewards and KL regularization.
 - **Exact Speculative Decoding** ([`speculative.py`](src/lora_forge/speculative.py)): 1-layer draft model proposes $\gamma=4$ tokens verified in a single parallel target forward pass with KV-cache rollback, guaranteeing exact target greedy equivalence.
+- **GQA & Paged KV-Cache Allocator** ([`paged_kv.py`](src/lora_forge/paged_kv.py)): Grouped-Query Attention (`n_heads=8, n_kv_heads=2`) paired with vLLM-style physical block page tables eliminating contiguous KV pre-allocation waste.
+- **Sparse Mixture-of-Experts (MoE)** ([`moe.py`](src/lora_forge/moe.py)): Token-choice Top-2 gating layer with Switch Transformer load-balancing auxiliary loss and utilization diagnostics.
+- **4-Bit NormalFloat (`NF4`) Block-Wise Quantization** ([`nf4.py`](src/lora_forge/nf4.py)): Exact 16-level Dettmers NF4 quantile codebook, nibble packing into `uint8`, and FP16 block absmax rescaling implemented from scratch.
 - **Dynamic INT8 Quantization & Serving API** ([`quantize.py`](src/lora_forge/quantize.py), [`api.py`](src/lora_forge/api.py)).
 
 ## Measured Benchmark Results (CPU Execution, Seed 42)
@@ -50,6 +53,10 @@ Observed via `python -m lora_forge.cli bench --out BENCHMARK.md` (`313` BPE voca
    - **DPO**: `final_loss=0.2955`, `reward_margin=3.3971`, **`preference_acc=92.9%`**.
    - **GRPO (RLVR)**: `final_mean_reward=1.0` across 8 policy steps with verifiable JSON+tool rewards.
    - **Speculative Decoding ($\gamma=4$)**: `acceptance_rate=55.6%`, **`2.33 tokens / target forward pass`** (7 tokens in 3 target passes) with exact output match.
+5. **Architecture Internals (`loraforge arch-bench`, 10/10 tests passing)**:
+   - **GQA + Paged KV-Cache**: **4.0x** KV-head projection reduction + **12.8x** paged memory savings (`10,240 B` vs `131,072 B` contiguous max, `10.0%` fragmentation).
+   - **Sparse Top-2 MoE**: `aux_loss=1.00282`, balanced expert routing `[0.2917, 0.25, 0.2083, 0.25]` (`1.4x` max/min ratio).
+   - **4-Bit NF4 Block Quantization**: **7.11x** compression (`1,048,576 B -> 147,456 B`) at **`0.996166` cosine similarity** (`RMSE=0.001749`).
 
 ## Quickstart
 
@@ -60,5 +67,6 @@ mypy src
 pytest -v
 python run.py bench --out BENCHMARK.md
 python run.py post-train
+python run.py arch-bench
 python run.py serve --port 8002
 ```
