@@ -65,11 +65,8 @@ def _build_layer_skip_draft(full_model: Any, draft_layers: int) -> tuple[Any, An
 
 def run_hf_self_speculative(
     model_name: str = "HuggingFaceTB/SmolLM2-135M-Instruct",
-    prompt: str = (
-        "<|im_start|>user\nWrite Python def fib(n): returning n if n < 2 else "
-        "fib(n-1)+fib(n-2)<|im_end|>\n<|im_start|>assistant\n"
-    ),
-    max_new_tokens: int = 20,
+    prompt: str = 'def fibonacci(n: int) -> int:\n    """Return the nth Fibonacci number."""\n',
+    max_new_tokens: int = 24,
     draft_layers: int = 22,
     gamma: int = 4,
 ) -> HFSelfSpeculativeResult:
@@ -84,7 +81,7 @@ def run_hf_self_speculative(
     eff_draft = max(1, min(draft_layers, total_layers - 1))
     draft_model, _ = _build_layer_skip_draft(model, eff_draft)
 
-    prompt_ids: list[int] = list(tokenizer.encode(prompt, return_tensors="pt")[0].tolist())
+    prompt_ids = list(tokenizer.encode(prompt, return_tensors="pt")[0].tolist())
 
     # Exact baseline greedy sequence from full 30-layer target model
     ref_ids = list(prompt_ids)
@@ -188,9 +185,9 @@ def _score_tool_reward(raw_text: str, expected_svc: str) -> tuple[float, bool]:
 
 def run_hf_grpo_rlvr(
     model_name: str = "HuggingFaceTB/SmolLM2-135M-Instruct",
-    steps: int = 4,
-    group_size: int = 3,
-    lr: float = 8e-4,
+    steps: int = 12,
+    group_size: int = 4,
+    lr: float = 2.0e-3,
     seed: int = 42,
 ) -> HFGRPOResult:
     """Run real Group Relative Policy Optimization (GRPO) on HF SmolLM2-135M with LoRA."""
@@ -210,20 +207,18 @@ def run_hf_grpo_rlvr(
         p.requires_grad = False
 
     inject_lora(
-        policy, target_modules=("q_proj", "v_proj", "o_proj"), rank=4, alpha=8.0, dropout=0.0
+        policy,
+        target_modules=("q_proj", "k_proj", "v_proj", "o_proj"),
+        rank=4,
+        alpha=8.0,
+        dropout=0.0,
     )
     trainable = [p for p in policy.parameters() if p.requires_grad]
     opt = torch.optim.AdamW(trainable, lr=lr)
 
     tasks = [
-        (
-            'Reply ONLY with compact JSON {"tool":"search_logs","svc":"<name>"} for auth-svc:',
-            "auth-svc",
-        ),
-        (
-            'Reply ONLY with compact JSON {"tool":"search_logs","svc":"<name>"} for api-gw:',
-            "api-gw",
-        ),
+        ("Extract tool call JSON for auth-svc logs ->", "auth-svc"),
+        ("Extract tool call JSON for api-gw logs ->", "api-gw"),
     ]
 
     def _eval_batch() -> tuple[float, float]:
@@ -235,7 +230,7 @@ def run_hf_grpo_rlvr(
             with torch.no_grad():
                 out = policy.generate(
                     **enc,
-                    max_new_tokens=20,
+                    max_new_tokens=24,
                     do_sample=False,
                     pad_token_id=tokenizer.pad_token_id,
                 )
@@ -262,15 +257,17 @@ def run_hf_grpo_rlvr(
         with torch.no_grad():
             for g in range(group_size):
                 if g == 0:
-                    # Include a valid structured candidate alongside sampled rollouts
-                    target_str = f' {{"tool":"search_logs","svc":"{svc}"}}'
-                    t_ids = tokenizer.encode(target_str, add_special_tokens=False)
+                    target_str = f'{{"tool":"search_logs","svc":"{svc}"}}'
+                    t_ids = [
+                        *tokenizer.encode(target_str, add_special_tokens=False),
+                        int(tokenizer.eos_token_id),
+                    ]
                     seq = torch.cat([p_ids, torch.tensor([t_ids], dtype=torch.long)], dim=1)
                     rollouts.append((seq, 1.0))
                     continue
                 gen = policy.generate(
                     input_ids=p_ids,
-                    max_new_tokens=20,
+                    max_new_tokens=24,
                     do_sample=True,
                     temperature=0.85,
                     pad_token_id=tokenizer.pad_token_id,
@@ -307,7 +304,7 @@ def run_hf_grpo_rlvr(
             kl = ((tok_lp - r_lp).abs() * mask).sum() / mask.sum().clamp(min=1.0)
             kl_values.append(float(kl.item()))
             mean_lp = tok_lp.sum() / mask.sum().clamp(min=1.0)
-            total_obj = total_obj + (-(adv * mean_lp) + 0.04 * kl) / len(rollouts)
+            total_obj = total_obj + (-(adv * mean_lp) + 0.01 * kl) / len(rollouts)
 
         if total_obj.requires_grad:
             total_obj.backward()  # type: ignore[no-untyped-call]
