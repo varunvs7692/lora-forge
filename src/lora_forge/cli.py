@@ -119,6 +119,24 @@ def arch_bench() -> None:
     console.print(f"[green]QLoRA NF4 (4-bit):[/green] {nf4_stats}")
 
 
+@app.command("hf-lora")
+def hf_lora_cmd(
+    steps: Annotated[int, typer.Option(help="Training steps on real SmolLM2-135M.")] = 10,
+    out: Annotated[Path | None, typer.Option(help="Optional path to save LoRA weights.")] = None,
+) -> None:
+    """Fine-tune real HuggingFace SmolLM2-135M-Instruct using custom LoRALinear."""
+    from lora_forge.hf_lora import run_hf_smol_lora_demo
+
+    res = run_hf_smol_lora_demo(steps=steps, adapter_out=out)
+    console.print(f"[cyan]Model:[/cyan] {res.model_name} ({res.total_params:,} total params)")
+    console.print(
+        f"[cyan]LoRA Params:[/cyan] {res.trainable_params:,} ({res.trainable_pct}%) | "
+        f"Loss: {res.initial_loss} -> {res.final_loss} in {res.train_sec}s"
+    )
+    console.print(f"[yellow]Base output:[/yellow] {res.base_output}")
+    console.print(f"[green]LoRA merged output:[/green] {res.merged_output}")
+
+
 @app.command()
 def serve(
     host: Annotated[str, typer.Option(help="Bind host.")] = "127.0.0.1",

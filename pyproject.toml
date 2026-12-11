@@ -16,6 +16,7 @@ dependencies = [
     "uvicorn>=0.32.0",
     "typer>=0.15.0",
     "rich>=13.9.0",
+    "transformers>=4.45.0",
 ]
 
 [project.optional-dependencies]
@@ -48,3 +49,7 @@ python_version = "3.11"
 strict = true
 mypy_path = "src"
 packages = ["lora_forge"]
+
+[[tool.mypy.overrides]]
+module = ["transformers.*"]
+ignore_missing_imports = true

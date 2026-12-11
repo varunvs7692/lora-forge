@@ -45,8 +45,12 @@ class LoRALinear(nn.Module):
 
         in_features = base.in_features
         out_features = base.out_features
-        self.lora_A = nn.Parameter(torch.empty(rank, in_features))
-        self.lora_B = nn.Parameter(torch.zeros(out_features, rank))
+        self.lora_A = nn.Parameter(
+            torch.empty(rank, in_features, device=base.weight.device, dtype=base.weight.dtype)
+        )
+        self.lora_B = nn.Parameter(
+            torch.zeros(out_features, rank, device=base.weight.device, dtype=base.weight.dtype)
+        )
         nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -64,6 +68,8 @@ class LoRALinear(nn.Module):
             self.base.in_features,
             self.base.out_features,
             bias=self.base.bias is not None,
+            device=self.base.weight.device,
+            dtype=self.base.weight.dtype,
         )
         with torch.no_grad():
             delta = (self.lora_B @ self.lora_A) * self.scaling
