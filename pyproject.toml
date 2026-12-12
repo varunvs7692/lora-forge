@@ -7,6 +7,7 @@ name = "lora-forge"
 version = "0.1.0"
 description = "First-principles PyTorch LLM internals: BPE tokenizer, RoPE + SwiGLU Transformer with KV-cache, custom LoRA adapters, INT8 quantization, and replay ablation."
 readme = "README.md"
+license = { text = "MIT" }
 requires-python = ">=3.11"
 dependencies = [
     "torch>=2.2.0",
