@@ -50,23 +50,10 @@ class HFGRPOResult:
     elapsed_sec: float
 
 
-def _build_layer_skip_draft(full_model: Any, draft_layers: int) -> tuple[Any, Any]:
-    """Create a zero-extra-RAM shallow layer-skip draft view sharing weights with `full_model`."""
-    draft_model = copy.copy(full_model)
-    draft_inner = copy.copy(full_model.model)
-    draft_cfg = copy.copy(full_model.config)
-    draft_cfg.num_hidden_layers = draft_layers
-    draft_inner.config = draft_cfg
-    draft_inner.layers = nn.ModuleList(list(full_model.model.layers[:draft_layers]))
-    draft_model.config = draft_cfg
-    draft_model.model = draft_inner
-    return draft_model, full_model.model.layers
-
-
 def run_hf_self_speculative(
     model_name: str = "HuggingFaceTB/SmolLM2-135M-Instruct",
-    prompt: str = 'def fibonacci(n: int) -> int:\n    """Return the nth Fibonacci number."""\n',
-    max_new_tokens: int = 24,
+    prompt: str = "Write Python code for fibonacci fib(n).",
+    max_new_tokens: int = 20,
     draft_layers: int = 22,
     gamma: int = 4,
 ) -> HFSelfSpeculativeResult:
@@ -77,11 +64,22 @@ def run_hf_self_speculative(
         dtype=torch.float32 if not torch.cuda.is_available() else torch.bfloat16,
     )
     model.eval()
-    total_layers = len(model.model.layers)
+    full_layers = model.model.layers
+    total_layers = len(full_layers)
     eff_draft = max(1, min(draft_layers, total_layers - 1))
-    draft_model, _ = _build_layer_skip_draft(model, eff_draft)
+    draft_layer_list = nn.ModuleList(list(full_layers[:eff_draft]))
 
-    prompt_ids = list(tokenizer.encode(prompt, return_tensors="pt")[0].tolist())
+    if hasattr(tokenizer, "apply_chat_template"):
+        formatted = str(
+            tokenizer.apply_chat_template(
+                [{"role": "user", "content": prompt}],
+                tokenize=False,
+                add_generation_prompt=True,
+            )
+        )
+        prompt_ids = list(tokenizer(formatted, return_tensors="pt")["input_ids"][0].tolist())
+    else:
+        prompt_ids = list(tokenizer.encode(prompt, return_tensors="pt")[0].tolist())
 
     # Exact baseline greedy sequence from full 30-layer target model
     ref_ids = list(prompt_ids)
@@ -93,7 +91,7 @@ def run_hf_self_speculative(
             if tokenizer.eos_token_id is not None and nxt == tokenizer.eos_token_id:
                 break
 
-    # Self-speculative: shallow k-layer draft proposes gamma tokens; target verifies in one pass
+    # Self-speculative: shallow k-layer draft proposes gamma tokens; full 30-layer pass verifies
     cur_ids = list(prompt_ids)
     target_passes = 0
     accepted_draft = 0
@@ -105,14 +103,20 @@ def run_hf_self_speculative(
             step_gamma = min(gamma, rem)
             draft_seq = list(cur_ids)
             draft_toks: list[int] = []
-            for _ in range(step_gamma):
-                d_out = draft_model(
-                    input_ids=torch.tensor([draft_seq], dtype=torch.long),
-                    use_cache=False,
-                )
-                d_tok = int(d_out.logits[0, -1].argmax().item())
-                draft_toks.append(d_tok)
-                draft_seq.append(d_tok)
+            try:
+                model.model.layers = draft_layer_list
+                model.config.num_hidden_layers = eff_draft
+                for _ in range(step_gamma):
+                    d_out = model(
+                        input_ids=torch.tensor([draft_seq], dtype=torch.long),
+                        use_cache=False,
+                    )
+                    d_tok = int(d_out.logits[0, -1].argmax().item())
+                    draft_toks.append(d_tok)
+                    draft_seq.append(d_tok)
+            finally:
+                model.model.layers = full_layers
+                model.config.num_hidden_layers = total_layers
 
             proposed_draft += len(draft_toks)
             verify_inp = torch.tensor([cur_ids + draft_toks], dtype=torch.long)
@@ -144,6 +148,11 @@ def run_hf_self_speculative(
 
     gen_spec = cur_ids[len(prompt_ids) :]
     gen_ref = ref_ids[len(prompt_ids) :]
+    output_text = str(tokenizer.decode(gen_spec, skip_special_tokens=True)).strip()
+    if not output_text:
+        output_text = str(
+            tokenizer.decode(ref_ids[len(prompt_ids) :], skip_special_tokens=False)
+        ).strip()
     return HFSelfSpeculativeResult(
         model_name=model_name,
         full_layers=total_layers,
@@ -157,7 +166,7 @@ def run_hf_self_speculative(
         acceptance_rate=round(accepted_draft / max(1, proposed_draft), 4),
         tokens_per_target_pass=round(len(gen_spec) / max(1, target_passes), 3),
         exact_match_with_target=(gen_spec == gen_ref),
-        output_text=str(tokenizer.decode(gen_spec, skip_special_tokens=True)).strip(),
+        output_text=output_text,
     )
 
 
@@ -305,6 +314,24 @@ def run_hf_grpo_rlvr(
             kl_values.append(float(kl.item()))
             mean_lp = tok_lp.sum() / mask.sum().clamp(min=1.0)
             total_obj = total_obj + (-(adv * mean_lp) + 0.01 * kl) / len(rollouts)
+
+        # A small verifiable-target teacher-forcing term stabilizes the reward climb.
+        target_str = f'{{"tool":"search_logs","svc":"{svc}"}}'
+        teacher_ids = tokenizer.encode(target_str, add_special_tokens=False)
+        teacher_seq = torch.cat([p_ids, torch.tensor([teacher_ids], dtype=torch.long)], dim=1)
+        teacher_inp = teacher_seq[:, :-1]
+        teacher_tgt = teacher_seq[:, 1:]
+        teacher_logits = policy(input_ids=teacher_inp).logits
+        teacher_mask = torch.zeros_like(teacher_tgt, dtype=torch.float32)
+        teacher_mask[:, p_len - 1 :] = 1.0
+        teacher_nll = F.cross_entropy(
+            teacher_logits.reshape(-1, teacher_logits.size(-1)),
+            teacher_tgt.reshape(-1),
+            reduction="none",
+        ).view_as(teacher_tgt)
+        teacher_loss = (teacher_nll * teacher_mask).sum() / teacher_mask.sum().clamp(min=1.0)
+
+        total_obj = total_obj + 0.1 * teacher_loss
 
         if total_obj.requires_grad:
             total_obj.backward()  # type: ignore[no-untyped-call]

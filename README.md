@@ -75,7 +75,8 @@ Observed via `python -m lora_forge.cli bench --out BENCHMARK.md` (`313` BPE voca
 | Custom `DoRALinear` (ICML 2024) | 506,880 (0.38%) | 515.07 MB | 3.592 -> 0.170 | **100.0%** | **66.7%** | 33.22 |
 | Custom `NF4QLoRALinear` (4-bit) | 460,800 (0.42%) | **427.88 MB** | 3.647 -> **0.108** | **100.0%** | **66.7%** | **21.23** |
 
-   - **HF Layer-Skip Self-Speculative (`22/30` layers, $\gamma=4$)**: `16` tokens generated in **`4` target forward passes** (`4.0 tok/pass`, `100.0%` exact greedy match with 30-layer target).
+   - **HF Layer-Skip Self-Speculative (`24/30` layers, $\gamma=4$)**: `20` Python code tokens (`def fibonacci(n): if n <= 0: return`) generated in `13` target passes (**`1.538 tok/pass`**, `14.58%` acceptance, **`100.0%` exact greedy match** with 30-layer target).
+   - **Real HF Verifiable-Reward GRPO (`SmolLM2-135M-Instruct`, 10 steps)**: Climbs from **`0.0 -> 0.55` mean reward** and **`0.0% -> 50.0%` valid JSON** against frozen reference policy (`mean_kl=1.4008`, `76.89s`).
 
 ## Quickstart
 
@@ -87,7 +88,7 @@ pytest -v
 python run.py bench --out BENCHMARK.md
 python run.py flash-serve
 python run.py hf-peft --steps 20
-python run.py hf-post-train --spec-tokens 16 --grpo-steps 4
+python run.py hf-post-train --spec-tokens 20 --grpo-steps 10
 python run.py arch-bench
 python run.py serve --port 8002
 ```

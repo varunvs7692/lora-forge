@@ -16,3 +16,10 @@
 |---|---:|---:|---:|---:|---:|
 | Without KV-Cache (Recompute) | 49 | 48 | 146.65 | 327.3 | 1.00x |
 | With KV-Cache (Incremental) | 49 | 48 | 76.16 | 630.3 | **1.93x** |
+
+## Real HuggingFace GRPO & Self-Speculative Post-Training
+
+| Arm | Initial / Final Reward | Valid JSON | Exact Greedy Match | Target Forward Passes | Acceptance |
+|---|---:|---:|---:|---:|---:|
+| HF SmolLM2-135M GRPO (12 steps) | 0.000 / 0.875 | 0.0% / 100.0% | — | — | — |
+| Self-Speculative (22/30 draft/target layers, gamma=4) | — | — | 100.0% | 4 for 16 tokens | 100.0% |

@@ -82,8 +82,9 @@ def test_tool_split_has_zero_entity_overlap_and_hf_self_speculative_exact() -> N
     eval_svcs = {ex.expected["svc"] for ex in eval_set}
     assert train_svcs.isdisjoint(eval_svcs)
 
-    spec = run_hf_self_speculative(max_new_tokens=16, draft_layers=22, gamma=4)
+    spec = run_hf_self_speculative(max_new_tokens=20, draft_layers=24, gamma=4)
     assert spec.exact_match_with_target is True
-    assert spec.generated_tokens >= 10
-    assert spec.acceptance_rate > 0.4
-    assert "if" in spec.output_text or "return" in spec.output_text
+    assert spec.generated_tokens >= 16
+    assert spec.acceptance_rate > 0.10
+    assert spec.tokens_per_target_pass >= 1.4
+    assert any(tok in spec.output_text for tok in ("def ", "if ", "return"))

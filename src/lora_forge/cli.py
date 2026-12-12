@@ -164,7 +164,7 @@ def hf_post_train_cmd(
     """Run real HF Layer-Skip Self-Speculative Decoding and Verifiable-Reward GRPO."""
     from lora_forge.hf_post_train import run_hf_grpo_rlvr, run_hf_self_speculative
 
-    spec = run_hf_self_speculative(max_new_tokens=spec_tokens, draft_layers=22, gamma=4)
+    spec = run_hf_self_speculative(max_new_tokens=spec_tokens, draft_layers=24, gamma=4)
     console.print(
         f"[cyan]HF Self-Speculative ({spec.draft_layers}/{spec.full_layers} layers):[/cyan] {spec}"
     )
