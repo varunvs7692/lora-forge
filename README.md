@@ -1,6 +1,8 @@
-# LoRA Forge — PyTorch LLM Internals, LoRA Adaptation & INT8 Quantization
+# LoRA Forge — FlashAttention-2, Continuous Batching, DoRA, QLoRA & RLVR
 
-First-principles implementation of modern decoder-only LLM internals and fine-tuning mechanics in pure PyTorch (`torch`), with zero `peft`/`transformers` magic wrappers.
+![Live LoRA Ablation Matrix, FlashAttention-2 & Continuous Batching Console](docs/console_llm.png)
+
+First-principles implementation of modern decoder-only LLM training and serving internals in PyTorch (`torch`): **FlashAttention-2 Online Softmax**, **Iteration-Level Continuous Batching + Prefix KV-Cache**, **DoRA (ICML 2024)**, **4-Bit Packed `NF4QLoRALinear`**, **HF Layer-Skip Self-Speculative Decoding**, **Verifiable-Reward GRPO**, **GPU QLoRA HuggingFace Hub Trainer** ([`scripts/train_gpu_qlora_hub.py`](scripts/train_gpu_qlora_hub.py)), and **Prometheus `/metrics` + Bearer Auth + Rate Limiting** ([`ops_middleware.py`](src/lora_forge/ops_middleware.py)).
 
 ## Architecture & Internals Implemented
 
@@ -90,5 +92,8 @@ python run.py flash-serve
 python run.py hf-peft --steps 20
 python run.py hf-post-train --spec-tokens 20 --grpo-steps 10
 python run.py arch-bench
+# Export GPU QLoRA HuggingFace Hub Model Card (dry-run verified locally; CUDA BF16 supported on GPU)
+python scripts/train_gpu_qlora_hub.py --dry-run --out-dir artifacts/qlora_export
+
 python run.py serve --port 8002
 ```

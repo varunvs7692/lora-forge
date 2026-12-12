@@ -1,0 +1,20 @@
+# Production GPU QLoRA / DoRA Training Config (A10G / L4 / T4 / Colab)
+base_model: HuggingFaceTB/SmolLM2-135M-Instruct  # Or Qwen/Qwen2.5-1.5B-Instruct on GPU
+peft_method: qlora  # lora | dora | qlora
+rank: 16
+alpha: 32.0
+block_size: 32
+target_modules:
+  - q_proj
+  - k_proj
+  - v_proj
+  - o_proj
+  - gate_proj
+  - up_proj
+  - down_proj
+learning_rate: 1.2e-3
+epochs: 3
+batch_size: 4
+grad_accum_steps: 4
+bf16_on_cuda: true
+export_hub_repo: varunvs7692/smollm2-tool-qlora

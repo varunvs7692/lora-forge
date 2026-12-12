@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import asdict
 from typing import Any
 
@@ -17,6 +18,7 @@ from lora_forge.evals import (
 )
 from lora_forge.flash_attn import benchmark_flash_attention
 from lora_forge.model import NanoLLM
+from lora_forge.ops_middleware import LoraMetricsRegistry, LoraSecurityMiddleware
 from lora_forge.serving_engine import BatchRequest, run_continuous_batch_benchmark
 from lora_forge.tokenizer import BPETokenizer
 
@@ -29,7 +31,10 @@ class GenerateRequest(BaseModel):
     use_cache: bool = True
 
 
-def create_app() -> FastAPI:
+def create_app(
+    api_key: str | None = None,
+    rate_limit_rpm: int | None = None,
+) -> FastAPI:
     """Create FastAPI app holding the trained LoRA-merged NanoLLM and experiment report."""
     report, model, tokenizer = run_lora_experiment()
     state: dict[str, Any] = {
@@ -37,7 +42,20 @@ def create_app() -> FastAPI:
         "model": model,
         "tokenizer": tokenizer,
     }
-    app = FastAPI(title="LoRA Forge Inference & Benchmark API", version="0.2.0")
+    eff_key = api_key if api_key is not None else os.environ.get("LORA_API_KEY")
+    eff_rpm = (
+        rate_limit_rpm
+        if rate_limit_rpm is not None
+        else int(os.environ.get("LORA_RATE_LIMIT_RPM", "240"))
+    )
+    app = FastAPI(title="LoRA Forge Inference & Benchmark API", version="0.3.0")
+    metrics_reg = LoraMetricsRegistry()
+    app.add_middleware(
+        LoraSecurityMiddleware,
+        registry=metrics_reg,
+        api_key=eff_key,
+        rate_limit_rpm=eff_rpm,
+    )
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -67,6 +85,7 @@ def create_app() -> FastAPI:
             max_new_tokens=req.max_new_tokens,
             use_cache=req.use_cache,
         )
+        metrics_reg.generated_tokens_total += len(text.split())
         return {
             "prompt": req.prompt,
             "output": text,
