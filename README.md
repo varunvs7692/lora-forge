@@ -97,3 +97,10 @@ python scripts/train_gpu_qlora_hub.py --dry-run --out-dir artifacts/qlora_export
 
 python run.py serve --port 8002
 ```
+
+## What This Proves / What This Does NOT Prove
+
+| What Is Proven (Verified Locally) | What Is NOT Proven Here |
+|---|---|
+| Exact mathematical correctness of FlashAttention-2 online softmax (`3.576e-7` max diff vs PyTorch SDPA), LoRA/DoRA merge equivalence, GQA + PagedKV allocation, NF4 quantization, DPO/GRPO losses, and speculative decoding (`100%` exact greedy match). | Custom CUDA/Triton kernel throughput speedups on real GPUs — all timings here ran in eager PyTorch on CPU (`NanoLLM` ~`392K` params + `SmolLM2-135M-Instruct`). |
+| Held-out generalization (`0% -> 100%` unseen JSON valid / `66.7%` exact match) and replay mixing restoring `100%` retention on `SmolLM2-135M` / `NanoLLM`. | End-to-end GPU CUDA QLoRA training of `7B+` models or `lm-evaluation-harness` runs ([`scripts/train_gpu_qlora_hub.py`](scripts/train_gpu_qlora_hub.py) verified via `--dry-run` on CPU without a CUDA GPU). |

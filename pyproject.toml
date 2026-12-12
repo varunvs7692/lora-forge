@@ -40,6 +40,7 @@ lora_forge = ["static/*.html"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+markers = ["slow: tests downloading external HuggingFace pretrained models"]
 
 [tool.ruff]
 line-length = 100

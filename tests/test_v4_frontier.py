@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pytest
 import torch
 import torch.nn as nn
 
@@ -76,6 +77,7 @@ def test_continuous_batching_prefix_cache_reduces_ops() -> None:
     assert report.compute_ops_reduction_x > 1.3
 
 
+@pytest.mark.slow
 def test_tool_split_has_zero_entity_overlap_and_hf_self_speculative_exact() -> None:
     train_set, eval_set = build_structured_tool_split()
     train_svcs = {ex.expected["svc"] for ex in train_set}

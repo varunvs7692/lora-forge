@@ -23,7 +23,7 @@ jobs:
         run: |
           ruff check src tests
           mypy src
-      - name: Run pytest suite
-        run: pytest -v
+      - name: Run fast CI pytest suite
+        run: pytest -m "not slow" -v
       - name: Run LoRA & Quantization benchmark
         run: loraforge bench
