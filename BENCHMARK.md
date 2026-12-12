@@ -17,9 +17,12 @@
 | Without KV-Cache (Recompute) | 49 | 48 | 146.65 | 327.3 | 1.00x |
 | With KV-Cache (Incremental) | 49 | 48 | 76.16 | 630.3 | **1.93x** |
 
-## Real HuggingFace GRPO & Self-Speculative Post-Training
+## Real HuggingFace SFT-Assisted GRPO & Self-Speculative Post-Training (`SmolLM2-135M-Instruct`)
 
-| Arm | Initial / Final Reward | Valid JSON | Exact Greedy Match | Target Forward Passes | Acceptance |
-|---|---:|---:|---:|---:|---:|
-| HF SmolLM2-135M GRPO (12 steps) | 0.000 / 0.875 | 0.0% / 100.0% | — | — | — |
-| Self-Speculative (22/30 draft/target layers, gamma=4) | — | — | 100.0% | 4 for 16 tokens | 100.0% |
+Prompt for self-speculative layer sweep (`max_new_tokens=20`, `gamma=4`): `"Write Python code for fibonacci fib(n)."`:
+
+| Arm | Initial / Final Reward | Valid JSON | Exact Greedy Match | Target Forward Passes (for 20 tok) | Draft Acceptance | Throughput (tok/pass) |
+|---|---:|---:|---:|---:|---:|---:|
+| HF SmolLM2-135M SFT-Assisted GRPO (12 steps; `g=0` seeded + NLL term) | 0.000 / 0.875 | 0.0% / 100.0% | — | — | — | — |
+| Self-Speculative (`22/30` draft layers, `gamma=4`) | — | — | 100.0% | 18 | 3.03% (2/66) | 1.111 |
+| Self-Speculative (`24/30` draft layers, `gamma=4`) | — | — | 100.0% | 13 | 14.58% (7/48) | **1.538** |

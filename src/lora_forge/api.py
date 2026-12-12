@@ -39,6 +39,7 @@ STATIC_INDEX = Path(__file__).parent / "static" / "index.html"
 def create_app(
     api_key: str | None = None,
     rate_limit_rpm: int | None = None,
+    cors_origins: list[str] | None = None,
 ) -> FastAPI:
     """Create FastAPI app holding the trained LoRA-merged NanoLLM and experiment report."""
     report, model, tokenizer = run_lora_experiment()
@@ -53,6 +54,20 @@ def create_app(
         if rate_limit_rpm is not None
         else int(os.environ.get("LORA_RATE_LIMIT_RPM", "240"))
     )
+    if cors_origins is not None:
+        eff_origins = cors_origins
+    else:
+        env_origins = os.environ.get("LORA_CORS_ORIGINS", "")
+        eff_origins = (
+            [o.strip() for o in env_origins.split(",") if o.strip()]
+            if env_origins.strip()
+            else [
+                "http://127.0.0.1:3000",
+                "http://localhost:3000",
+                "http://127.0.0.1:8002",
+                "http://localhost:8002",
+            ]
+        )
     app = FastAPI(title="LoRA Forge Inference & Benchmark API", version="0.3.0")
     metrics_reg = LoraMetricsRegistry()
     app.add_middleware(
@@ -63,8 +78,8 @@ def create_app(
     )
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
-        allow_credentials=True,
+        allow_origins=eff_origins,
+        allow_credentials=("*" not in eff_origins),
         allow_methods=["*"],
         allow_headers=["*"],
     )

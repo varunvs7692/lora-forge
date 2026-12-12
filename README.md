@@ -77,8 +77,8 @@ Observed via `python -m lora_forge.cli bench --out BENCHMARK.md` (`313` BPE voca
 | Custom `DoRALinear` (ICML 2024) | 506,880 (0.38%) | 515.07 MB | 3.592 -> 0.170 | **100.0%** | **66.7%** | 33.22 |
 | Custom `NF4QLoRALinear` (4-bit) | 460,800 (0.42%) | **427.88 MB** | 3.647 -> **0.108** | **100.0%** | **66.7%** | **21.23** |
 
-   - **HF Layer-Skip Self-Speculative (`24/30` layers, $\gamma=4$)**: `20` Python code tokens (`def fibonacci(n): if n <= 0: return`) generated in `13` target passes (**`1.538 tok/pass`**, `14.58%` acceptance, **`100.0%` exact greedy match** with 30-layer target).
-   - **Real HF Verifiable-Reward GRPO (`SmolLM2-135M-Instruct`, 10 steps)**: Climbs from **`0.0 -> 0.55` mean reward** and **`0.0% -> 50.0%` valid JSON** against frozen reference policy (`mean_kl=1.4008`, `76.89s`).
+   - **HF Layer-Skip Self-Speculative (`SmolLM2-135M-Instruct`, prompt=`"Write Python code for fibonacci fib(n)."`, `max_new_tokens=20`, $\gamma=4$):** Depth-monotonic comparison matching [`BENCHMARK.md`](BENCHMARK.md) — `22/30` draft layers achieves `3.03%` acceptance (`2/66`, `18` passes, **`1.111 tok/pass`**), while `24/30` draft layers improves to **`14.58%` acceptance (`7/48`, `13` passes, `1.538 tok/pass`)**, both `100.0%` exact greedy match with the 30-layer model.
+   - **Real HF Verifiable-Reward SFT-Assisted GRPO (`SmolLM2-135M-Instruct`, 10 steps):** Seeds group rollout `g == 0` with the valid schema target alongside an auxiliary teacher-forcing stabilizing loss (`hf_post_train.py`), climbing **`0.0 -> 0.55` mean reward** and **`0.0% -> 50.0%` valid JSON** (`12` steps reaches `0.875` reward / `100%` valid JSON against frozen reference logits).
 
 ## Quickstart
 

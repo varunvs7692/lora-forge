@@ -22,14 +22,18 @@ def test_lora_ops_middleware_and_gpu_model_card_dry_run(tmp_path: Path) -> None:
     client = TestClient(app)
     assert client.get("/").status_code == 200
     assert client.get("/health").status_code == 200
+    assert client.get("/metrics").status_code == 401
     assert client.get("/api/benchmark").status_code == 401
 
     h = {"Authorization": "Bearer lora-secret"}
     assert client.get("/api/benchmark", headers=h).status_code == 200
     assert client.get("/api/benchmark", headers=h).status_code == 200
     assert client.get("/api/benchmark", headers=h).status_code == 429
+    assert client.get("/unmatched_lora_404").status_code == 404
 
-    m = client.get("/metrics")
+    m = client.get("/metrics", headers=h)
     assert m.status_code == 200
     assert "http_requests_total" in m.text
+    assert 'path="/unmatched"' in m.text
+    assert "unmatched_lora_404" not in m.text
     assert "security_auth_rejections_total" in m.text

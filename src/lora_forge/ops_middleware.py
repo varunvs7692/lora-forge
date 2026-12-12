@@ -74,23 +74,30 @@ class LoraSecurityMiddleware(BaseHTTPMiddleware):
         self._hits: dict[str, deque[float]] = defaultdict(deque)
         self._lock = threading.Lock()
 
+    def _authorized(self, request: Request) -> bool:
+        if not self.api_key:
+            return True
+        auth = request.headers.get("authorization", "")
+        tok = (
+            auth[7:].strip()
+            if auth.lower().startswith("bearer ")
+            else request.headers.get("x-api-key", "").strip()
+        )
+        return hmac.compare_digest(tok, self.api_key)
+
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
-        path = request.url.path
-        if path == "/metrics":
+        raw_path = request.url.path
+        if raw_path == "/metrics":
+            if not self._authorized(request):
+                self.registry.auth_rejections += 1
+                return JSONResponse(status_code=401, content={"detail": "Unauthorized"})
             return PlainTextResponse(self.registry.render(), media_type="text/plain; version=0.0.4")
 
         remaining = self.rate_limit_rpm
-        if request.method != "OPTIONS" and path.startswith("/api/"):
-            if self.api_key:
-                auth = request.headers.get("authorization", "")
-                tok = (
-                    auth[7:].strip()
-                    if auth.lower().startswith("bearer ")
-                    else request.headers.get("x-api-key", "").strip()
-                )
-                if not hmac.compare_digest(tok, self.api_key):
-                    self.registry.auth_rejections += 1
-                    return JSONResponse(status_code=401, content={"detail": "Unauthorized"})
+        if request.method != "OPTIONS" and raw_path.startswith("/api/"):
+            if not self._authorized(request):
+                self.registry.auth_rejections += 1
+                return JSONResponse(status_code=401, content={"detail": "Unauthorized"})
 
             key = request.client.host if request.client else "local"
             now = time.monotonic()
@@ -110,6 +117,10 @@ class LoraSecurityMiddleware(BaseHTTPMiddleware):
 
         t0 = time.perf_counter()
         resp = await call_next(request)
-        self.registry.observe(request.method, path, resp.status_code, time.perf_counter() - t0)
+        matched_route = request.scope.get("route")
+        metric_path = str(getattr(matched_route, "path", "/unmatched"))
+        self.registry.observe(
+            request.method, metric_path, resp.status_code, time.perf_counter() - t0
+        )
         resp.headers["X-RateLimit-Remaining"] = str(remaining)
         return resp
