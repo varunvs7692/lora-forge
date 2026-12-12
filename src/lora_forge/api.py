@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import os
 from dataclasses import asdict
+from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
 from lora_forge.evals import (
@@ -29,6 +31,9 @@ class GenerateRequest(BaseModel):
     prompt: str = Field(..., min_length=2)
     max_new_tokens: int = Field(default=44, ge=4, le=128)
     use_cache: bool = True
+
+
+STATIC_INDEX = Path(__file__).parent / "static" / "index.html"
 
 
 def create_app(
@@ -63,6 +68,12 @@ def create_app(
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    @app.get("/", response_class=HTMLResponse)
+    async def root_dashboard() -> HTMLResponse:
+        if not STATIC_INDEX.exists():
+            return HTMLResponse("<h1>LoRA Forge API</h1>", status_code=200)
+        return HTMLResponse(STATIC_INDEX.read_text(encoding="utf-8"))
 
     @app.get("/health")
     async def health() -> dict[str, Any]:

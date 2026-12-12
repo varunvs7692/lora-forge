@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LoRA Forge — Inference, Ablation &amp; FlashAttention-2 Console</title>
+  <style>
+    :root {
+      --bg: #080d1a;
+      --panel: #111827;
+      --border: #263248;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --ok: #34d399;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: Inter, system-ui, sans-serif; background: var(--bg); color: var(--text); }
+    header { padding: 16px 24px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; }
+    main { max-width: 1100px; margin: 0 auto; padding: 20px 24px 48px; }
+    .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px; margin-bottom: 16px; }
+    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+    input, button { padding: 9px 12px; border-radius: 7px; border: 1px solid var(--border); background: #182236; color: var(--text); font-size: 13px; }
+    input { width: 100%; }
+    button { cursor: pointer; font-weight: 600; background: var(--accent); color: #051624; border: none; margin-top: 10px; }
+    button.sec { background: #1e293b; color: var(--text); border: 1px solid var(--border); margin-left: 8px; }
+    pre { background: #050912; border: 1px solid var(--border); border-radius: 8px; padding: 12px; font-size: 12px; overflow: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+    th, td { padding: 8px; border-bottom: 1px solid var(--border); text-align: left; }
+    th { color: var(--muted); }
+    .badge { font-size: 12px; color: var(--ok); }
+    @media (max-width: 900px) { .grid-2 { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <header>
+    <h1 style="margin:0;font-size:18px;">LoRA Forge &mdash; Inference, FlashAttention-2 &amp; Continuous Batching</h1>
+    <span id="status" class="badge">Connecting...</span>
+  </header>
+  <main>
+    <div class="grid-2">
+      <div class="card">
+        <h3 style="margin-top:0;">NanoLLM Inference Playground</h3>
+        <input id="promptInput" value="tool: find error logs in auth-svc" />
+        <label style="display:flex;align-items:center;gap:8px;margin-top:10px;font-size:13px;">
+          <input type="checkbox" id="kvCheck" checked style="width:auto;" /> Incremental KV-Cache Enabled
+        </label>
+        <button id="genBtn">Generate Tokens</button>
+        <button id="benchBtn" class="sec">Run FlashAttn &amp; Batching Bench</button>
+        <pre id="genOut">(click Generate Tokens)</pre>
+      </div>
+      <div class="card">
+        <h3 style="margin-top:0;">LoRA &amp; INT8 Ablation Matrix</h3>
+        <table>
+          <thead><tr><th>Arm</th><th>Trainable %</th><th>Tool Acc</th><th>Retention</th><th>Size KB</th></tr></thead>
+          <tbody id="armsBody"></tbody>
+        </table>
+      </div>
+    </div>
+    <div id="internalsBox" class="card" style="display:none;"></div>
+  </main>
+  <script>
+    const el = (id) => document.getElementById(id);
+    async function init() {
+      const h = await fetch('/health').then(r => r.json());
+      el('status').textContent = `vocab=${h.vocab_size} · d_model=${h.d_model} · layers=${h.n_layers}`;
+      const b = await fetch('/api/benchmark').then(r => r.json());
+      el('armsBody').innerHTML = (b.report?.arms || []).map(a => `
+        <tr><td>${a.arm_name}</td><td>${a.trainable_pct}%</td><td>${(a.tool_exact_acc*100).toFixed(0)}%</td><td>${(a.general_retention_acc*100).toFixed(0)}%</td><td>${a.size_kb.toFixed(1)}</td></tr>
+      `).join('');
+    }
+    el('genBtn').onclick = async () => {
+      el('genOut').textContent = 'Generating...';
+      const r = await fetch('/api/generate', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ prompt: el('promptInput').value, use_cache: el('kvCheck').checked })
+      });
+      const data = await r.json();
+      el('genOut').textContent = r.ok ? `${data.output}\n\n[ttft=${data.ttft_ms}ms | speed=${data.tokens_per_sec} tok/s | kv_cache=${data.use_cache}]` : JSON.stringify(data);
+    };
+    el('benchBtn').onclick = async () => {
+      el('benchBtn').disabled = true;
+      try {
+        const d = await fetch('/api/internals-bench').then(r => r.json());
+        el('internalsBox').style.display = 'block';
+        el('internalsBox').innerHTML = `<pre>${JSON.stringify(d, null, 2)}</pre>`;
+      } finally {
+        el('benchBtn').disabled = false;
+      }
+    };
+    init();
+  </script>
+</body>
+</html>

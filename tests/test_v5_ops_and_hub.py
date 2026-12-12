@@ -20,6 +20,7 @@ def test_lora_ops_middleware_and_gpu_model_card_dry_run(tmp_path: Path) -> None:
 
     app = create_app(api_key="lora-secret", rate_limit_rpm=2)
     client = TestClient(app)
+    assert client.get("/").status_code == 200
     assert client.get("/health").status_code == 200
     assert client.get("/api/benchmark").status_code == 401
 
