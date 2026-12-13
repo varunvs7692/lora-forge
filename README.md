@@ -80,6 +80,17 @@ Observed via `python -m lora_forge.cli bench --out BENCHMARK.md` (`313` BPE voca
    - **HF Layer-Skip Self-Speculative (`SmolLM2-135M-Instruct`, prompt=`"Write Python code for fibonacci fib(n)."`, `max_new_tokens=20`, $\gamma=4$):** Depth-monotonic comparison matching [`BENCHMARK.md`](BENCHMARK.md) — `22/30` draft layers achieves `3.03%` acceptance (`2/66`, `18` passes, **`1.111 tok/pass`**), while `24/30` draft layers improves to **`14.58%` acceptance (`7/48`, `13` passes, `1.538 tok/pass`)**, both `100.0%` exact greedy match with the 30-layer model.
    - **Real HF Verifiable-Reward SFT-Assisted GRPO (`SmolLM2-135M-Instruct`, 10 steps):** Seeds group rollout `g == 0` with the valid schema target alongside an auxiliary teacher-forcing stabilizing loss (`hf_post_train.py`), climbing **`0.0 -> 0.55` mean reward** and **`0.0% -> 50.0%` valid JSON** (`12` steps reaches `0.875` reward / `100%` valid JSON against frozen reference logits).
 
+## Closed-Loop Data Flywheel, Pure-RL GRPO Collapse & Unified GQA+PagedKV
+
+1. **Closed-Loop Data Flywheel (`loraforge flywheel-distill`, `forge-agent -> lora-forge`)**: Trained custom `LoRALinear` (`r=4`, `460,800 / 134.52M = 0.343%` trainable params, 5 epochs in `78.56s` CPU, loss `0.5746 -> 0.2221`) strictly on `8/8` passing `forge-agent` trajectories (`task_01..08`) and evaluated on strictly disjoint `task_09..12`:
+   - **Held-out Completion NLL:** `0.6924 -> 0.4694` (**`-20.0%` perplexity `2.00 -> 1.60`**, dropping across all 4 unseen tasks).
+   - **Unseen Target File Localization:** **`0.0% -> 25.0%`** (`task_10_json_patch`).
+   - **Honest Negative Result (`pytest pass@1`: `0.0% -> 0.0%`):** At `N=8` full-module JSON targets (`max_new_tokens=230`), escaping long Python bodies hits token-length truncation before solving unseen algorithms zero-shot.
+2. **Pure On-Policy RL vs SFT-Assisted GRPO (`loraforge grpo-ablate`, `SmolLM2-135M-Instruct`, 8 steps, G=3)**:
+   - `SFT-Assisted GRPO` (`g=0` seeded + `0.1*teacher_loss`): `0.0 -> 0.85` reward, `100%` valid JSON (`55.23s`).
+   - `Pure On-Policy RL GRPO` (`pure_rl=True`): **`0.0 -> 0.0` reward, `mean_kl=0.0`** (`56.06s`) — proving empirically why cold-start SFT is required before RLVR when base policy valid-JSON probability is near zero.
+3. **Unified `NanoLLM` GQA + `PagedKVCache` + Continuous Batching (`loraforge unified-serve`)**: `8Q/2KV` (`4.0×` KV projection reduction), **`16.0×` PagedKV memory savings** (`8,192 B` vs `131,072 B`), **`55.71%` padding waste eliminated** (`2.26×` ops reduction, `75.0%` prefix hit rate, `544.2 tok/s`).
+
 ## Quickstart
 
 ```bash

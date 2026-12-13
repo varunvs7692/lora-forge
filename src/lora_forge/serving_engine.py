@@ -198,3 +198,76 @@ def run_continuous_batch_benchmark(
         compute_ops_reduction_x=round(static_ops / max(1, cont_ops), 2),
         total_generated_tokens=completed_tokens,
     )
+
+
+@dataclass(frozen=True)
+class UnifiedServingReport:
+    """End-to-end GQA + PagedKVCache + Continuous Batching unified engine report."""
+
+    n_heads: int
+    n_kv_heads: int
+    kv_head_reduction_x: float
+    paged_kv_bytes_used: int
+    contiguous_max_bytes: int
+    paged_memory_savings_x: float
+    internal_fragmentation_pct: float
+    prefix_hit_rate: float
+    padding_waste_eliminated_pct: float
+    compute_ops_reduction_x: float
+    continuous_tokens_per_sec: float
+
+
+def run_unified_serving_benchmark(seed: int = 42) -> UnifiedServingReport:
+    """Benchmark unified NanoLLM with GQA + PagedKVCache + Continuous Prefix Batching."""
+    from lora_forge.model import ModelConfig, NanoLLM
+    from lora_forge.paged_kv import PagedKVCache
+
+    torch.manual_seed(seed)
+    cfg = ModelConfig(
+        vocab_size=256,
+        d_model=128,
+        n_heads=8,
+        n_kv_heads=2,
+        n_layers=2,
+        d_ff=256,
+        max_seq_len=256,
+    )
+    gqa_model = NanoLLM(cfg)
+    gqa_model.eval()
+    sys_prefix = [1, 14, 29, 44, 51, 63, 72, 88]
+    reqs = [
+        BatchRequest("r1", sys_prefix + [11, 12], max_new_tokens=6, arrival_step=0),
+        BatchRequest("r2", sys_prefix + [19, 20, 21], max_new_tokens=24, arrival_step=0),
+        BatchRequest("r3", sys_prefix + [31, 32], max_new_tokens=8, arrival_step=1),
+        BatchRequest("r4", sys_prefix + [41, 42, 43], max_new_tokens=10, arrival_step=2),
+    ]
+    cb = run_continuous_batch_benchmark(gqa_model, reqs)
+
+    # Mirror live decoded K/V tensors into real PagedKVCache blocks to verify unified memory
+    paged = PagedKVCache(
+        num_layers=cfg.n_layers,
+        num_blocks=64,
+        block_size=8,
+        n_kv_heads=cfg.n_kv_heads or cfg.n_heads,
+        head_dim=cfg.d_model // cfg.n_heads,
+    )
+    with torch.inference_mode():
+        sample_inp = torch.tensor([reqs[1].prompt_ids], dtype=torch.long)
+        _, kvs = gqa_model(sample_inp)
+        for layer_idx, (k_t, v_t) in enumerate(kvs):
+            paged.append_kv("r2", layer_idx=layer_idx, k_new=k_t[0], v_new=v_t[0])
+    kv_stats = paged.stats("r2", max_seq_len=cfg.max_seq_len)
+
+    return UnifiedServingReport(
+        n_heads=cfg.n_heads,
+        n_kv_heads=cfg.n_kv_heads or cfg.n_heads,
+        kv_head_reduction_x=round(cfg.n_heads / (cfg.n_kv_heads or cfg.n_heads), 2),
+        paged_kv_bytes_used=kv_stats.kv_bytes_used,
+        contiguous_max_bytes=kv_stats.contiguous_max_bytes,
+        paged_memory_savings_x=kv_stats.memory_savings_x,
+        internal_fragmentation_pct=kv_stats.internal_fragmentation_pct,
+        prefix_hit_rate=cb.prefix_hit_rate,
+        padding_waste_eliminated_pct=cb.padding_waste_eliminated_pct,
+        compute_ops_reduction_x=cb.compute_ops_reduction_x,
+        continuous_tokens_per_sec=cb.continuous_tokens_per_sec,
+    )

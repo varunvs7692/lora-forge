@@ -13,7 +13,7 @@ import torch.nn.functional as F
 
 @dataclass(frozen=True)
 class ModelConfig:
-    """Hyperparameters for NanoLLM."""
+    """Hyperparameters for NanoLLM (supports optional GQA via `n_kv_heads`)."""
 
     vocab_size: int = 384
     d_model: int = 128
@@ -22,6 +22,7 @@ class ModelConfig:
     d_ff: int = 384
     max_seq_len: int = 256
     dropout: float = 0.05
+    n_kv_heads: int | None = None
 
 
 class RMSNorm(nn.Module):
@@ -137,12 +138,26 @@ class SwiGLUFFN(nn.Module):
 
 
 class TransformerBlock(nn.Module):
-    """Pre-norm Transformer decoder block."""
+    """Pre-norm Transformer decoder block supporting MHA and Grouped-Query Attention."""
+
+    attn: nn.Module
 
     def __init__(self, cfg: ModelConfig) -> None:
         super().__init__()
         self.norm1 = RMSNorm(cfg.d_model)
-        self.attn = CausalSelfAttention(cfg)
+        self._use_gqa = cfg.n_kv_heads is not None and cfg.n_kv_heads < cfg.n_heads
+        if self._use_gqa:
+            from lora_forge.paged_kv import GroupedQueryAttention
+
+            assert cfg.n_kv_heads is not None
+            self.attn = GroupedQueryAttention(
+                d_model=cfg.d_model,
+                n_heads=cfg.n_heads,
+                n_kv_heads=cfg.n_kv_heads,
+                max_seq_len=cfg.max_seq_len,
+            )
+        else:
+            self.attn = CausalSelfAttention(cfg)
         self.norm2 = RMSNorm(cfg.d_model)
         self.ffn = SwiGLUFFN(cfg)
 
@@ -153,7 +168,10 @@ class TransformerBlock(nn.Module):
         sin: torch.Tensor,
         past_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
-        attn_out, new_kv = self.attn(self.norm1(x), cos, sin, past_kv=past_kv)
+        if self._use_gqa:
+            attn_out, new_kv = self.attn(self.norm1(x), past_kv=past_kv)
+        else:
+            attn_out, new_kv = self.attn(self.norm1(x), cos, sin, past_kv=past_kv)
         x = x + attn_out
         x = x + self.ffn(self.norm2(x))
         return x, new_kv

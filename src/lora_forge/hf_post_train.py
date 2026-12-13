@@ -48,6 +48,7 @@ class HFGRPOResult:
     final_valid_json_rate: float
     mean_kl: float
     elapsed_sec: float
+    pure_rl: bool = False
 
 
 def run_hf_self_speculative(
@@ -198,8 +199,9 @@ def run_hf_grpo_rlvr(
     group_size: int = 4,
     lr: float = 2.0e-3,
     seed: int = 42,
+    pure_rl: bool = False,
 ) -> HFGRPOResult:
-    """Run real Group Relative Policy Optimization (GRPO) on HF SmolLM2-135M with LoRA."""
+    """Run Group Relative Policy Optimization on HF SmolLM2-135M (SFT-assisted or pure RL)."""
     torch.manual_seed(seed)
     t0 = time.perf_counter()
     tokenizer = AutoTokenizer.from_pretrained(model_name)
@@ -265,7 +267,7 @@ def run_hf_grpo_rlvr(
         policy.eval()
         with torch.no_grad():
             for g in range(group_size):
-                if g == 0:
+                if g == 0 and not pure_rl:
                     target_str = f'{{"tool":"search_logs","svc":"{svc}"}}'
                     t_ids = [
                         *tokenizer.encode(target_str, add_special_tokens=False),
@@ -315,23 +317,23 @@ def run_hf_grpo_rlvr(
             mean_lp = tok_lp.sum() / mask.sum().clamp(min=1.0)
             total_obj = total_obj + (-(adv * mean_lp) + 0.01 * kl) / len(rollouts)
 
-        # A small verifiable-target teacher-forcing term stabilizes the reward climb.
-        target_str = f'{{"tool":"search_logs","svc":"{svc}"}}'
-        teacher_ids = tokenizer.encode(target_str, add_special_tokens=False)
-        teacher_seq = torch.cat([p_ids, torch.tensor([teacher_ids], dtype=torch.long)], dim=1)
-        teacher_inp = teacher_seq[:, :-1]
-        teacher_tgt = teacher_seq[:, 1:]
-        teacher_logits = policy(input_ids=teacher_inp).logits
-        teacher_mask = torch.zeros_like(teacher_tgt, dtype=torch.float32)
-        teacher_mask[:, p_len - 1 :] = 1.0
-        teacher_nll = F.cross_entropy(
-            teacher_logits.reshape(-1, teacher_logits.size(-1)),
-            teacher_tgt.reshape(-1),
-            reduction="none",
-        ).view_as(teacher_tgt)
-        teacher_loss = (teacher_nll * teacher_mask).sum() / teacher_mask.sum().clamp(min=1.0)
-
-        total_obj = total_obj + 0.1 * teacher_loss
+        if not pure_rl:
+            # Auxiliary teacher-forcing term stabilizes cold-start reward climb.
+            target_str = f'{{"tool":"search_logs","svc":"{svc}"}}'
+            teacher_ids = tokenizer.encode(target_str, add_special_tokens=False)
+            teacher_seq = torch.cat([p_ids, torch.tensor([teacher_ids], dtype=torch.long)], dim=1)
+            teacher_inp = teacher_seq[:, :-1]
+            teacher_tgt = teacher_seq[:, 1:]
+            teacher_logits = policy(input_ids=teacher_inp).logits
+            teacher_mask = torch.zeros_like(teacher_tgt, dtype=torch.float32)
+            teacher_mask[:, p_len - 1 :] = 1.0
+            teacher_nll = F.cross_entropy(
+                teacher_logits.reshape(-1, teacher_logits.size(-1)),
+                teacher_tgt.reshape(-1),
+                reduction="none",
+            ).view_as(teacher_tgt)
+            teacher_loss = (teacher_nll * teacher_mask).sum() / teacher_mask.sum().clamp(min=1.0)
+            total_obj = total_obj + 0.1 * teacher_loss
 
         if total_obj.requires_grad:
             total_obj.backward()  # type: ignore[no-untyped-call]
@@ -350,4 +352,16 @@ def run_hf_grpo_rlvr(
         final_valid_json_rate=fin_valid,
         mean_kl=round(sum(kl_values) / max(1, len(kl_values)), 4),
         elapsed_sec=elapsed,
+        pure_rl=pure_rl,
     )
+
+
+def run_hf_grpo_ablation(
+    steps: int = 8,
+    group_size: int = 4,
+    seed: int = 42,
+) -> dict[str, HFGRPOResult]:
+    """Compare Pure On-Policy RL vs SFT-Assisted GRPO side-by-side on SmolLM2-135M."""
+    sft_assisted = run_hf_grpo_rlvr(steps=steps, group_size=group_size, seed=seed, pure_rl=False)
+    pure_rl = run_hf_grpo_rlvr(steps=steps, group_size=group_size, seed=seed, pure_rl=True)
+    return {"sft_assisted_grpo": sft_assisted, "pure_rl_grpo": pure_rl}

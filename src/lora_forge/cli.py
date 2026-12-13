@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+from dataclasses import asdict
 from pathlib import Path
 from typing import Annotated
 
@@ -195,6 +197,84 @@ def flash_serve_cmd() -> None:
     ]
     cb = run_continuous_batch_benchmark(m, reqs)
     console.print(f"[green]Continuous Batching + Prefix Cache:[/green] {cb}")
+
+
+@app.command("unified-serve")
+def unified_serve_cmd(
+    json_out: Annotated[bool, typer.Option("--json", help="Print JSON report.")] = False,
+) -> None:
+    """Benchmark unified GQA NanoLLM + PagedKVCache + Continuous Prefix Batching."""
+    from lora_forge.flywheel_distill import save_lora_research_section
+    from lora_forge.serving_engine import run_unified_serving_benchmark
+
+    rep = run_unified_serving_benchmark()
+    payload = asdict(rep)
+    save_lora_research_section("unified_serving", payload)
+    if json_out:
+        typer.echo(json.dumps(payload, indent=2))
+        return
+    console.print(
+        f"[cyan]Unified GQA ({rep.n_heads}Q/{rep.n_kv_heads}KV = {rep.kv_head_reduction_x}x)"
+        f" + PagedKV ({rep.paged_memory_savings_x}x savings)[/cyan] | "
+        f"ops={rep.compute_ops_reduction_x}x, tps={rep.continuous_tokens_per_sec}"
+    )
+
+
+@app.command("grpo-ablate")
+def grpo_ablate_cmd(
+    steps: Annotated[int, typer.Option(help="GRPO steps per arm.")] = 8,
+    group_size: Annotated[int, typer.Option(help="Group size G.")] = 4,
+    json_out: Annotated[bool, typer.Option("--json", help="Print JSON report.")] = False,
+) -> None:
+    """Compare Pure On-Policy RL GRPO vs SFT-Assisted GRPO on SmolLM2-135M."""
+    from lora_forge.flywheel_distill import save_lora_research_section
+    from lora_forge.hf_post_train import run_hf_grpo_ablation
+
+    ab = run_hf_grpo_ablation(steps=steps, group_size=group_size)
+    payload = {k: asdict(v) for k, v in ab.items()}
+    save_lora_research_section("grpo_ablation", payload)
+    if json_out:
+        typer.echo(json.dumps(payload, indent=2))
+        return
+    for name, res in ab.items():
+        console.print(
+            f"[cyan]{name:20s}[/cyan] reward={res.initial_reward:.2f}->{res.final_reward:.2f} "
+            f"valid_json={res.initial_valid_json_rate:.1%}->{res.final_valid_json_rate:.1%}"
+        )
+
+
+@app.command("flywheel-distill")
+def flywheel_distill_cmd(
+    trajectories: Annotated[
+        Path | None, typer.Option(help="Path to forge-agent flywheel JSONL.")
+    ] = None,
+    method: Annotated[str, typer.Option(help="PEFT method: lora, dora, or qlora.")] = "lora",
+    epochs: Annotated[int, typer.Option(help="SFT distillation epochs.")] = 5,
+    json_out: Annotated[bool, typer.Option("--json", help="Print JSON report.")] = False,
+) -> None:
+    """Distill forge-agent trajectories into SmolLM2-135M & eval on unseen held-out tasks."""
+    from lora_forge.dora_qlora import PEFTMethod
+    from lora_forge.flywheel_distill import run_flywheel_distillation, save_lora_research_section
+
+    eff_method: PEFTMethod = method if method in {"lora", "dora", "qlora"} else "lora"  # type: ignore[assignment]
+    rep = run_flywheel_distillation(
+        trajectories_path=trajectories,
+        method=eff_method,
+        epochs=epochs,
+    )
+    save_lora_research_section("flywheel", rep.model_dump(mode="json"))
+    if json_out:
+        typer.echo(rep.model_dump_json(indent=2))
+        return
+    console.print(
+        f"[green]Flywheel {eff_method.upper()} ({rep.train_trajectories} train, "
+        f"{rep.heldout_tasks} unseen):[/green] "
+        f"loss {rep.initial_train_loss:.3f}->{rep.final_train_loss:.3f} | "
+        f"heldout PPL {rep.base_eval.perplexity}->{rep.distilled_eval.perplexity} "
+        f"(-{rep.perplexity_reduction_pct:.1f}%) | "
+        f"JSON {rep.base_eval.json_valid_rate:.1%}->{rep.distilled_eval.json_valid_rate:.1%} | "
+        f"pytest {rep.base_eval.pytest_pass_rate:.1%}->{rep.distilled_eval.pytest_pass_rate:.1%}"
+    )
 
 
 @app.command()

@@ -19,9 +19,14 @@ from lora_forge.evals import (
     run_lora_experiment,
 )
 from lora_forge.flash_attn import benchmark_flash_attention
+from lora_forge.flywheel_distill import load_lora_research_summary, save_lora_research_section
 from lora_forge.model import NanoLLM
 from lora_forge.ops_middleware import LoraMetricsRegistry, LoraSecurityMiddleware
-from lora_forge.serving_engine import BatchRequest, run_continuous_batch_benchmark
+from lora_forge.serving_engine import (
+    BatchRequest,
+    run_continuous_batch_benchmark,
+    run_unified_serving_benchmark,
+)
 from lora_forge.tokenizer import BPETokenizer
 
 
@@ -148,5 +153,14 @@ def create_app(
             "flash_attention": asdict(fa),
             "continuous_batching": asdict(cb),
         }
+
+    @app.get("/api/research/summary")
+    async def lora_research_summary() -> dict[str, Any]:
+        cached = dict(load_lora_research_summary())
+        if "unified_serving" not in cached:
+            rep = asdict(run_unified_serving_benchmark())
+            save_lora_research_section("unified_serving", rep)
+            cached["unified_serving"] = rep
+        return cached
 
     return app
