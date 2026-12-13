@@ -1,6 +1,7 @@
 # LoRA Forge — FlashAttention-2, Continuous Batching, DoRA, QLoRA & RLVR
 
 [![CI](https://github.com/varunvs7692/lora-forge/actions/workflows/ci.yml/badge.svg)](https://github.com/varunvs7692/lora-forge/actions/workflows/ci.yml)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/varunvs7692/lora-forge/blob/main/notebooks/colab_research_gpu.ipynb)
 
 ![Live LoRA Ablation Matrix, FlashAttention-2 & Continuous Batching Console](docs/console_llm.png)
 
