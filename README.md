@@ -1,5 +1,7 @@
 # LoRA Forge — FlashAttention-2, Continuous Batching, DoRA, QLoRA & RLVR
 
+[![CI](https://github.com/varunvs7692/lora-forge/actions/workflows/ci.yml/badge.svg)](https://github.com/varunvs7692/lora-forge/actions/workflows/ci.yml)
+
 ![Live LoRA Ablation Matrix, FlashAttention-2 & Continuous Batching Console](docs/console_llm.png)
 
 First-principles implementation of modern decoder-only LLM training and serving internals in PyTorch (`torch`): **FlashAttention-2 Online Softmax**, **Iteration-Level Continuous Batching + Prefix KV-Cache**, **DoRA (ICML 2024)**, **4-Bit Packed `NF4QLoRALinear`**, **HF Layer-Skip Self-Speculative Decoding**, **Verifiable-Reward GRPO**, **GPU QLoRA HuggingFace Hub Trainer** ([`scripts/train_gpu_qlora_hub.py`](scripts/train_gpu_qlora_hub.py)), and **Prometheus `/metrics` + Bearer Auth + Rate Limiting** ([`ops_middleware.py`](src/lora_forge/ops_middleware.py)).
@@ -113,5 +115,5 @@ python run.py serve --port 8002
 
 | What Is Proven (Verified Locally) | What Is NOT Proven Here |
 |---|---|
-| Exact mathematical correctness of FlashAttention-2 online softmax (`3.576e-7` max diff vs PyTorch SDPA), LoRA/DoRA merge equivalence, GQA + PagedKV allocation, NF4 quantization, DPO/GRPO losses, and speculative decoding (`100%` exact greedy match). | Custom CUDA/Triton kernel throughput speedups on real GPUs — all timings here ran in eager PyTorch on CPU (`NanoLLM` ~`392K` params + `SmolLM2-135M-Instruct`). |
-| Held-out generalization (`0% -> 100%` unseen JSON valid / `66.7%` exact match) and replay mixing restoring `100%` retention on `SmolLM2-135M` / `NanoLLM`. | End-to-end GPU CUDA QLoRA training of `7B+` models or `lm-evaluation-harness` runs ([`scripts/train_gpu_qlora_hub.py`](scripts/train_gpu_qlora_hub.py) verified via `--dry-run` on CPU without a CUDA GPU). |
+| Exact mathematical correctness of FlashAttention-2 online softmax (`3.576e-7` max diff vs PyTorch SDPA; educational Python tiling loop, slower than fused C++ SDPA), LoRA/DoRA merge equivalence, GQA + PagedKV allocation, NF4 quantization, DPO/GRPO losses, and speculative decoding (`100%` exact greedy match). | Custom CUDA/Triton kernel throughput speedups on real GPUs — all timings here ran in eager PyTorch on CPU (`NanoLLM` ~`392K` params + `SmolLM2-135M-Instruct`). |
+| Held-out generalization (`0% -> 100%` unseen JSON valid / `66.7%` exact match on `hf-peft`) and replay mixing restoring `100%` retention; `grpo-ablate` measures SFT-assisted vs Pure-RL collapse honestly (`0.85` vs `0.0` on the 2 GRPO training prompts `auth-svc`/`api-gw`). | Unseen generalization of HF GRPO (`run_hf_grpo_rlvr` evaluates on the same 2 prompts used during training) or multi-GPU `7B+` QLoRA runs ([`scripts/train_gpu_qlora_hub.py`](scripts/train_gpu_qlora_hub.py) verified via `--dry-run` on CPU without a CUDA GPU). |
