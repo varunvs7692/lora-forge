@@ -85,14 +85,16 @@ Observed via `python -m lora_forge.cli bench --out BENCHMARK.md` (`313` BPE voca
 
 ## Closed-Loop Data Flywheel, Pure-RL GRPO Collapse & Unified GQA+PagedKV
 
-1. **Closed-Loop Data Flywheel (`loraforge flywheel-distill`, `forge-agent -> lora-forge`)**: Trained custom `LoRALinear` (`r=4`, `460,800 / 134.52M = 0.343%` trainable params, 5 epochs in `78.56s` CPU, loss `0.5746 -> 0.2221`) strictly on `8/8` passing `forge-agent` trajectories (`task_01..08`) and evaluated on strictly disjoint `task_09..12`:
-   - **Held-out Completion NLL:** `0.6924 -> 0.4694` (**`-20.0%` perplexity `2.00 -> 1.60`**, dropping across all 4 unseen tasks).
-   - **Unseen Target File Localization:** **`0.0% -> 25.0%`** (`task_10_json_patch`).
-   - **Honest Negative Result (`pytest pass@1`: `0.0% -> 0.0%`):** At `N=8` full-module JSON targets (`max_new_tokens=230`), escaping long Python bodies hits token-length truncation before solving unseen algorithms zero-shot.
-2. **Pure On-Policy RL vs SFT-Assisted GRPO (`loraforge grpo-ablate`, `SmolLM2-135M-Instruct`, 8 steps, G=3)**:
-   - `SFT-Assisted GRPO` (`g=0` seeded + `0.1*teacher_loss`): `0.0 -> 0.85` reward, `100%` valid JSON (`55.23s`).
-   - `Pure On-Policy RL GRPO` (`pure_rl=True`): **`0.0 -> 0.0` reward, `mean_kl=0.0`** (`56.06s`) — proving empirically why cold-start SFT is required before RLVR when base policy valid-JSON probability is near zero.
-3. **Unified `NanoLLM` GQA + `PagedKVCache` + Continuous Batching (`loraforge unified-serve`)**: `8Q/2KV` (`4.0×` KV projection reduction), **`16.0×` PagedKV memory savings** (`8,192 B` vs `131,072 B`), **`55.71%` padding waste eliminated** (`2.26×` ops reduction, `75.0%` prefix hit rate, `544.2 tok/s`).
+1. **2-Stage Diff-Hunk Flywheel & Execution-Feedback DPO (`loraforge flywheel-dpo`, `forge-agent -> lora-forge`)**: Switching from full-module JSON targets to compact `(search, replace)` diff hunks (`~65` tokens) trained `Stage-1 LoRA SFT` (`6 epochs`) on `8/8` passing `forge-agent` trajectories (`task_01..08`), followed by `24` on-policy sandbox `pytest` rollouts -> `8` execution pairs for `Stage-2 DPO` (`acc=1.0, margin=+1.2593`) evaluated on strictly disjoint `task_09..12` ([`results/flywheel_dpo.json`](results/flywheel_dpo.json)):
+   - `Base Diff-Hunk`: NLL `0.6991` (`2.01 PPL`), `25.0%` JSON valid, `0.0%` File Match, `0.0%` AST valid.
+   - **`Stage-1 Diff-Hunk SFT`**: NLL `0.4769` (`1.61 PPL`), **`50.0%` JSON valid**, **`50.0%` File Match**, **`25.0%` AST valid** (`task_12_circuit_breaker`).
+   - **`Stage-2 Vanilla Execution-DPO` (Honest Negative Result)**: NLL improved to `0.4649` (`1.59 PPL`), yet greedy JSON validity collapsed (`50% -> 0%`) due to **DPO likelihood displacement** without an auxiliary SFT-NLL anchor.
+2. **GRPO Cold-Start Reward-Shaping Ablation (`loraforge grpo-ablate`, `SmolLM2-135M`, `8 steps, G=4`)**:
+   - `pure_rl_sparse`: `0.0 -> 0.0` reward, `KL=0.0000` (collapse) | `pure_rl_dense_shaped`: **`0.0 -> 0.10` reward, `KL=0.0665`** (breaks zero-gradient freeze, `0%` full JSON) | `sft_assisted_grpo`: **`0.0 -> 0.90` reward, `100%` valid JSON** ([`results/grpo_rescue.json`](results/grpo_rescue.json)).
+3. **Real Pretraining Compute Scaling Law & Bit-Width Pareto (`scaling-law`, `quant-frontier`)**:
+   - **`NanoLLM` Scaling Law ($C = 6ND$):** `76.4K -> 242.6K -> 736.6K` params reduces validation loss by **`84.48%`** (`0.5598 -> 0.0869`, power-law **`α = -0.8255, R² = 0.8749`**; [`results/scaling_law.json`](results/scaling_law.json)).
+   - **Precision Frontier (`SmolLM2-135M`):** `FP32` (`513.1 MB`, `208.80 PPL`, `14.0 tok/s`), `Dynamic-INT8` (`236.6 MB`, `512.73 PPL`, `9.23 tok/s` outlier sensitivity), **`4-bit-NF4` (`169.8 MB, 3.02×` reduction, `241.64 PPL`, `3.0 tok/s`)** ([`results/precision_frontier.json`](results/precision_frontier.json)).
+4. **Unified `NanoLLM` GQA + `PagedKVCache` + Continuous Batching (`loraforge unified-serve`)**: `8Q/2KV` (`4.0×` KV projection reduction), **`16.0×` PagedKV memory savings** (`8,192 B` vs `131,072 B`), **`55.71%` padding waste eliminated** (`2.26×` ops reduction, `75.0%` prefix hit rate, `544.2 tok/s`).
 
 ## Quickstart
 

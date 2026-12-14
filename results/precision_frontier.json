@@ -1,0 +1,36 @@
+{
+  "model_name": "HuggingFaceTB/SmolLM2-135M-Instruct",
+  "eval_samples": 4,
+  "points": [
+    {
+      "precision": "FP32",
+      "bits_per_weight": 32.0,
+      "weight_mb": 513.13,
+      "memory_reduction_x": 1.0,
+      "heldout_loss": 5.3414,
+      "heldout_perplexity": 208.8,
+      "decode_tokens_per_sec": 14.0,
+      "elapsed_sec": 3.87
+    },
+    {
+      "precision": "Dynamic-INT8",
+      "bits_per_weight": 8.0,
+      "weight_mb": 236.64,
+      "memory_reduction_x": 2.17,
+      "heldout_loss": 6.2397,
+      "heldout_perplexity": 512.73,
+      "decode_tokens_per_sec": 9.23,
+      "elapsed_sec": 6.17
+    },
+    {
+      "precision": "4-bit-NF4",
+      "bits_per_weight": 4.5,
+      "weight_mb": 169.75,
+      "memory_reduction_x": 3.02,
+      "heldout_loss": 5.4874,
+      "heldout_perplexity": 241.64,
+      "decode_tokens_per_sec": 3.0,
+      "elapsed_sec": 15.64
+    }
+  ]
+}

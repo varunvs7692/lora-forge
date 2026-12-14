@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import copy
 import json
 import math
 import shutil
@@ -11,7 +12,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import torch
 import torch.nn.functional as F
@@ -153,6 +154,41 @@ def parse_patch_json(raw_text: str) -> tuple[str | None, str | None, bool]:
     return None, None, False
 
 
+def parse_diff_hunk_json(
+    raw_text: str, buggy_code: str
+) -> tuple[str | None, str | None, bool]:
+    """Parse `{ "file": ..., "search": ..., "replace": ... }` JSON and reconstruct code."""
+    text = raw_text.strip()
+    start = text.find("{")
+    if start < 0:
+        return None, None, False
+    obj: Any = None
+    try:
+        obj = json.loads(text[start:])
+    except json.JSONDecodeError:
+        end = text.rfind("}")
+        if end <= start:
+            return None, None, False
+        try:
+            obj = json.loads(text[start : end + 1])
+        except json.JSONDecodeError:
+            return None, None, False
+
+    if not isinstance(obj, dict):
+        return None, None, False
+    f = obj.get("file")
+    search = obj.get("search")
+    replace = obj.get("replace")
+    if not (isinstance(f, str) and isinstance(search, str) and isinstance(replace, str)):
+        return None, None, False
+    if search and search in buggy_code:
+        return f, buggy_code.replace(search, replace, 1), True
+    stripped = search.strip()
+    if stripped and buggy_code.count(stripped) == 1:
+        return f, buggy_code.replace(stripped, replace.strip(), 1), True
+    return f, None, True
+
+
 def _run_pytest_sandbox(
     files: dict[str, str], target_file: str, code: str, timeout: int = 12
 ) -> bool:
@@ -189,6 +225,7 @@ def evaluate_heldout_trajectories(
     arm_name: str,
     max_new_tokens: int = 230,
     run_sandbox: bool = True,
+    representation: Literal["full_module", "diff_hunk"] = "full_module",
 ) -> FlywheelHeldoutEval:
     """Measure held-out completion NLL, JSON validity, AST validity, & pytest pass@1."""
     model.eval()
@@ -200,9 +237,14 @@ def evaluate_heldout_trajectories(
     latencies: list[float] = []
     per_task: list[dict[str, Any]] = []
 
+    use_hunk = representation == "diff_hunk"
     for rec in heldout_records:
-        prompt = str(rec["prompt_text"])
-        gold_comp = " " + str(rec["completion_text"])
+        if use_hunk and rec.get("diff_hunk_prompt") and rec.get("diff_hunk_completion"):
+            prompt = str(rec["diff_hunk_prompt"])
+            gold_comp = " " + str(rec["diff_hunk_completion"])
+        else:
+            prompt = str(rec["prompt_text"])
+            gold_comp = " " + str(rec["completion_text"])
         p_ids = tokenizer.encode(prompt, add_special_tokens=False)
         c_ids = tokenizer.encode(gold_comp, add_special_tokens=False)
         full_ids = p_ids + c_ids
@@ -233,7 +275,12 @@ def evaluate_heldout_trajectories(
         decoded = str(
             tokenizer.decode(gen[0][enc["input_ids"].shape[1] :], skip_special_tokens=True)
         )
-        pred_file, pred_code, json_ok = parse_patch_json(decoded)
+        if use_hunk:
+            pred_file, pred_code, json_ok = parse_diff_hunk_json(
+                decoded, str(rec.get("buggy_code", ""))
+            )
+        else:
+            pred_file, pred_code, json_ok = parse_patch_json(decoded)
         target_file = str(rec["buggy_file"])
         file_ok = bool(json_ok and pred_file == target_file)
         ast_ok = False
@@ -408,15 +455,270 @@ def run_flywheel_distillation(
     )
 
 
+class IterativeFlywheelReport(BaseModel):
+    """2-Stage Closed-Loop Flywheel: Compact Diff-Hunk SFT -> On-Policy Execution-DPO."""
+
+    model_name: str
+    representation: str = "diff_hunk"
+    train_tasks: int
+    heldout_tasks: int
+    sft_epochs: int
+    dpo_epochs: int
+    dpo_pairs_collected: int
+    dpo_execution_rollouts: int
+    dpo_initial_loss: float
+    dpo_final_loss: float
+    dpo_preference_acc: float
+    dpo_reward_margin: float
+    base_eval: FlywheelHeldoutEval
+    sft_eval: FlywheelHeldoutEval
+    dpo_eval: FlywheelHeldoutEval
+    total_sec: float
+
+
+def _hf_seq_log_prob(model: Any, prompt_ids: list[int], comp_ids: list[int]) -> torch.Tensor:
+    full = prompt_ids + comp_ids
+    inp = torch.tensor([full[:-1]], dtype=torch.long)
+    tgt = torch.tensor([full[1:]], dtype=torch.long)
+    logits = model(input_ids=inp).logits
+    lp = F.log_softmax(logits, dim=-1)
+    tok_lp = torch.gather(lp, dim=-1, index=tgt.unsqueeze(-1)).squeeze(-1)
+    start = max(0, len(prompt_ids) - 1)
+    return tok_lp[0, start:].sum()
+
+
+def run_iterative_flywheel_dpo(
+    trajectories_path: Path | str | None = None,
+    model_name: str = "HuggingFaceTB/SmolLM2-135M-Instruct",
+    sft_epochs: int = 6,
+    dpo_epochs: int = 4,
+    samples_per_task: int = 3,
+    beta: float = 0.15,
+    max_new_tokens: int = 150,
+    seed: int = 42,
+    run_sandbox: bool = True,
+) -> IterativeFlywheelReport:
+    """Run compact Diff-Hunk LoRA SFT followed by on-policy pytest Execution-Feedback DPO."""
+    torch.manual_seed(seed)
+    t0 = time.perf_counter()
+    src_path = Path(trajectories_path or default_flywheel_jsonl_path())
+    train_recs, heldout_recs = load_flywheel_records(src_path)
+
+    tokenizer = AutoTokenizer.from_pretrained(model_name)
+    if tokenizer.pad_token_id is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    eos = tokenizer.eos_token or ""
+
+    model: Any = AutoModelForCausalLM.from_pretrained(
+        model_name,
+        dtype=torch.float32 if not torch.cuda.is_available() else torch.bfloat16,
+    )
+    base_eval = evaluate_heldout_trajectories(
+        model=model,
+        tokenizer=tokenizer,
+        heldout_records=heldout_recs,
+        arm_name=f"{model_name} (Base Diff-Hunk)",
+        max_new_tokens=max_new_tokens,
+        run_sandbox=run_sandbox,
+        representation="diff_hunk",
+    )
+
+    # Stage 1: Compact Diff-Hunk LoRA SFT (target ~65 tokens instead of truncated full files)
+    inject_peft(
+        model,
+        method="lora",
+        target_modules=("q_proj", "k_proj", "v_proj", "o_proj"),
+        rank=8,
+        alpha=16.0,
+        dropout=0.0,
+    )
+    sft_trainable = [p for p in model.parameters() if p.requires_grad]
+    sft_opt = torch.optim.AdamW(sft_trainable, lr=2.5e-3, weight_decay=0.01)
+
+    encoded_train: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+    for rec in train_recs:
+        p_txt = str(rec.get("diff_hunk_prompt") or rec["prompt_text"])
+        c_txt = str(rec.get("diff_hunk_completion") or rec["completion_text"])
+        p_ids = tokenizer.encode(p_txt, add_special_tokens=False)
+        c_ids = tokenizer.encode(" " + c_txt + eos, add_special_tokens=False)
+        ids = p_ids + c_ids
+        inp = torch.tensor([ids[:-1]], dtype=torch.long)
+        tgt = torch.tensor([ids[1:]], dtype=torch.long)
+        mask = torch.zeros_like(tgt, dtype=torch.bool)
+        mask[:, max(0, len(p_ids) - 1) :] = True
+        encoded_train.append((inp, tgt, mask))
+
+    model.train()
+    for _ in range(sft_epochs):
+        for idx in torch.randperm(len(encoded_train)).tolist():
+            inp, tgt, mask = encoded_train[idx]
+            logits = model(input_ids=inp).logits
+            masked_tgt = tgt.masked_fill(~mask, -100)
+            loss = F.cross_entropy(
+                logits.reshape(-1, logits.size(-1)),
+                masked_tgt.reshape(-1),
+                ignore_index=-100,
+            )
+            sft_opt.zero_grad(set_to_none=True)
+            loss.backward()  # type: ignore[no-untyped-call]
+            torch.nn.utils.clip_grad_norm_(sft_trainable, 1.0)
+            sft_opt.step()
+
+    merge_peft(model)
+    sft_eval = evaluate_heldout_trajectories(
+        model=model,
+        tokenizer=tokenizer,
+        heldout_records=heldout_recs,
+        arm_name=f"{model_name} (Stage-1 Diff-Hunk SFT)",
+        max_new_tokens=max_new_tokens,
+        run_sandbox=run_sandbox,
+        representation="diff_hunk",
+    )
+
+    # Stage 2: Sample on-policy diffs on TRAIN split & verify with pytest to harvest DPO pairs
+    model.eval()
+    dpo_pairs: list[tuple[str, str, str]] = []
+    total_rollouts = 0
+    for rec in train_recs:
+        p_txt = str(rec.get("diff_hunk_prompt") or rec["prompt_text"])
+        chosen_txt = str(rec.get("diff_hunk_completion") or rec["completion_text"])
+        target_file = str(rec["buggy_file"])
+        buggy_code = str(rec.get("buggy_code", ""))
+        enc = tokenizer(p_txt, return_tensors="pt")
+        rejected_candidate: str | None = None
+
+        for _ in range(samples_per_task):
+            total_rollouts += 1
+            with torch.inference_mode():
+                gen = model.generate(
+                    **enc,
+                    max_new_tokens=max_new_tokens,
+                    do_sample=True,
+                    temperature=0.85,
+                    pad_token_id=tokenizer.pad_token_id,
+                )
+            dec = str(
+                tokenizer.decode(gen[0][enc["input_ids"].shape[1] :], skip_special_tokens=True)
+            ).strip()
+            pred_file, pred_code, json_ok = parse_diff_hunk_json(dec, buggy_code)
+            passed = False
+            if (
+                run_sandbox
+                and json_ok
+                and pred_file == target_file
+                and pred_code is not None
+                and isinstance(rec.get("files"), dict)
+            ):
+                try:
+                    ast.parse(pred_code)
+                    passed = _run_pytest_sandbox(rec["files"], target_file, pred_code)
+                except SyntaxError:
+                    passed = False
+            if passed:
+                chosen_txt = dec
+            elif rejected_candidate is None and dec and dec != chosen_txt:
+                rejected_candidate = dec
+
+        if rejected_candidate is None:
+            rejected_candidate = '{"file": "' + target_file + '", "search": "noop", "replace": ""}'
+        dpo_pairs.append((p_txt, chosen_txt, rejected_candidate))
+
+    ref_model = copy.deepcopy(model)
+    ref_model.eval()
+    for p in ref_model.parameters():
+        p.requires_grad = False
+
+    inject_peft(
+        model,
+        method="lora",
+        target_modules=("q_proj", "k_proj", "v_proj", "o_proj"),
+        rank=4,
+        alpha=8.0,
+        dropout=0.0,
+    )
+    dpo_trainable = [p for p in model.parameters() if p.requires_grad]
+    dpo_opt = torch.optim.AdamW(dpo_trainable, lr=8.0e-4, weight_decay=0.01)
+
+    encoded_pairs = [
+        (
+            tokenizer.encode(p, add_special_tokens=False),
+            tokenizer.encode(" " + w + eos, add_special_tokens=False),
+            tokenizer.encode(" " + r + eos, add_special_tokens=False),
+        )
+        for p, w, r in dpo_pairs
+    ]
+    dpo_losses: list[float] = []
+    last_acc = 0.0
+    last_margin = 0.0
+    model.train()
+    for _ in range(dpo_epochs):
+        margins: list[float] = []
+        correct = 0
+        batch_losses: list[torch.Tensor] = []
+        for p_ids, w_ids, r_ids in encoded_pairs:
+            pi_w = _hf_seq_log_prob(model, p_ids, w_ids)
+            pi_l = _hf_seq_log_prob(model, p_ids, r_ids)
+            with torch.no_grad():
+                ref_w = _hf_seq_log_prob(ref_model, p_ids, w_ids)
+                ref_l = _hf_seq_log_prob(ref_model, p_ids, r_ids)
+            rw = beta * (pi_w - ref_w)
+            rl = beta * (pi_l - ref_l)
+            batch_losses.append(-F.logsigmoid(rw - rl))
+            m = float((rw - rl).item())
+            margins.append(m)
+            if m > 0.0:
+                correct += 1
+        step_loss = torch.stack(batch_losses).mean()
+        dpo_opt.zero_grad(set_to_none=True)
+        step_loss.backward()  # type: ignore[no-untyped-call]
+        torch.nn.utils.clip_grad_norm_(dpo_trainable, 1.0)
+        dpo_opt.step()
+        dpo_losses.append(float(step_loss.item()))
+        last_acc = correct / max(1, len(encoded_pairs))
+        last_margin = sum(margins) / max(1, len(margins))
+
+    merge_peft(model)
+    dpo_eval = evaluate_heldout_trajectories(
+        model=model,
+        tokenizer=tokenizer,
+        heldout_records=heldout_recs,
+        arm_name=f"{model_name} (Stage-2 Execution-DPO)",
+        max_new_tokens=max_new_tokens,
+        run_sandbox=run_sandbox,
+        representation="diff_hunk",
+    )
+
+    return IterativeFlywheelReport(
+        model_name=model_name,
+        train_tasks=len(train_recs),
+        heldout_tasks=len(heldout_recs),
+        sft_epochs=sft_epochs,
+        dpo_epochs=dpo_epochs,
+        dpo_pairs_collected=len(dpo_pairs),
+        dpo_execution_rollouts=total_rollouts,
+        dpo_initial_loss=round(dpo_losses[0], 4),
+        dpo_final_loss=round(dpo_losses[-1], 4),
+        dpo_preference_acc=round(last_acc, 4),
+        dpo_reward_margin=round(last_margin, 4),
+        base_eval=base_eval,
+        sft_eval=sft_eval,
+        dpo_eval=dpo_eval,
+        total_sec=round(time.perf_counter() - t0, 2),
+    )
+
+
 __all__ = [
     "FlywheelDistillationReport",
     "FlywheelHeldoutEval",
+    "IterativeFlywheelReport",
     "default_flywheel_jsonl_path",
     "evaluate_heldout_trajectories",
     "load_flywheel_records",
     "load_lora_research_summary",
     "lora_research_summary_path",
+    "parse_diff_hunk_json",
     "parse_patch_json",
     "run_flywheel_distillation",
+    "run_iterative_flywheel_dpo",
     "save_lora_research_section",
 ]

@@ -238,8 +238,79 @@ def grpo_ablate_cmd(
         return
     for name, res in ab.items():
         console.print(
-            f"[cyan]{name:20s}[/cyan] reward={res.initial_reward:.2f}->{res.final_reward:.2f} "
+            f"[cyan]{name:22s}[/cyan] reward={res.initial_reward:.2f}->{res.final_reward:.2f} "
             f"valid_json={res.initial_valid_json_rate:.1%}->{res.final_valid_json_rate:.1%}"
+        )
+
+
+@app.command("flywheel-dpo")
+def flywheel_dpo_cmd(
+    trajectories: Annotated[
+        Path | None, typer.Option(help="Path to forge-agent flywheel JSONL.")
+    ] = None,
+    sft_epochs: Annotated[int, typer.Option(help="Stage-1 diff-hunk LoRA SFT epochs.")] = 6,
+    dpo_epochs: Annotated[int, typer.Option(help="Stage-2 execution-DPO epochs.")] = 4,
+    json_out: Annotated[bool, typer.Option("--json", help="Print JSON report.")] = False,
+) -> None:
+    """Run Base -> Stage-1 Diff-Hunk LoRA SFT -> Stage-2 On-Policy Execution-DPO Flywheel."""
+    from lora_forge.flywheel_distill import run_iterative_flywheel_dpo, save_lora_research_section
+
+    rep = run_iterative_flywheel_dpo(
+        trajectories_path=trajectories,
+        sft_epochs=sft_epochs,
+        dpo_epochs=dpo_epochs,
+    )
+    save_lora_research_section("flywheel_dpo", rep.model_dump(mode="json"))
+    if json_out:
+        typer.echo(rep.model_dump_json(indent=2))
+        return
+    console.print(
+        f"[green]Iterative Flywheel (Diff-Hunk):[/green] "
+        f"PPL {rep.base_eval.perplexity}->{rep.sft_eval.perplexity}->{rep.dpo_eval.perplexity} | "
+        f"JSON {rep.base_eval.json_valid_rate:.1%}->{rep.sft_eval.json_valid_rate:.1%}"
+        f"->{rep.dpo_eval.json_valid_rate:.1%} | "
+        f"pytest {rep.base_eval.pytest_pass_rate:.1%}->{rep.sft_eval.pytest_pass_rate:.1%}"
+        f"->{rep.dpo_eval.pytest_pass_rate:.1%} (pairs={rep.dpo_pairs_collected})"
+    )
+
+
+@app.command("scaling-law")
+def scaling_law_cmd(
+    epochs: Annotated[int, typer.Option(help="Epochs per NanoLLM pretraining scale.")] = 18,
+    json_out: Annotated[bool, typer.Option("--json", help="Print JSON report.")] = False,
+) -> None:
+    """Fit power-law compute scaling L(C) across Tiny, Small, and Medium NanoLLM runs."""
+    from lora_forge.flywheel_distill import save_lora_research_section
+    from lora_forge.scaling_frontier import run_pretraining_scaling_law
+
+    rep = run_pretraining_scaling_law(epochs=epochs)
+    save_lora_research_section("scaling_law", rep.model_dump(mode="json"))
+    if json_out:
+        typer.echo(rep.model_dump_json(indent=2))
+        return
+    console.print(
+        f"[cyan]Pretraining Scaling alpha={rep.power_law_exponent_alpha} "
+        f"(R2={rep.log_log_r2}):[/cyan] val loss reduction={rep.loss_reduction_pct}%"
+    )
+
+
+@app.command("quant-frontier")
+def quant_frontier_cmd(
+    json_out: Annotated[bool, typer.Option("--json", help="Print JSON report.")] = False,
+) -> None:
+    """Evaluate FP32 vs Dynamic INT8 vs Packed 4-bit NF4 Pareto frontier on SmolLM2-135M."""
+    from lora_forge.flywheel_distill import save_lora_research_section
+    from lora_forge.scaling_frontier import run_precision_frontier
+
+    rep = run_precision_frontier()
+    save_lora_research_section("precision_frontier", rep.model_dump(mode="json"))
+    if json_out:
+        typer.echo(rep.model_dump_json(indent=2))
+        return
+    for p in rep.points:
+        console.print(
+            f"[cyan]{p.precision:14s}[/cyan] {p.weight_mb:6.2f}MB ({p.memory_reduction_x}x) | "
+            f"PPL={p.heldout_perplexity} | {p.decode_tokens_per_sec:.2f} tok/s"
         )
 
 

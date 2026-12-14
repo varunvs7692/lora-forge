@@ -1,0 +1,45 @@
+{
+  "vocab_size": 313,
+  "epochs": 18,
+  "points": [
+    {
+      "scale_name": "Tiny",
+      "d_model": 48,
+      "n_layers": 2,
+      "params": 76368,
+      "tokens_seen": 12186,
+      "compute_flops": 5583722688.0,
+      "train_loss": 0.42,
+      "val_loss": 0.5598,
+      "val_perplexity": 1.75,
+      "train_sec": 0.86
+    },
+    {
+      "scale_name": "Small",
+      "d_model": 80,
+      "n_layers": 3,
+      "params": 242640,
+      "tokens_seen": 12186,
+      "compute_flops": 17740866240.0,
+      "train_loss": 0.0684,
+      "val_loss": 0.1173,
+      "val_perplexity": 1.12,
+      "train_sec": 1.46
+    },
+    {
+      "scale_name": "Medium",
+      "d_model": 128,
+      "n_layers": 4,
+      "params": 736640,
+      "tokens_seen": 12186,
+      "compute_flops": 53860170240.0,
+      "train_loss": 0.0184,
+      "val_loss": 0.0869,
+      "val_perplexity": 1.09,
+      "train_sec": 2.42
+    }
+  ],
+  "power_law_exponent_alpha": -0.8255,
+  "log_log_r2": 0.8749,
+  "loss_reduction_pct": 84.48
+}

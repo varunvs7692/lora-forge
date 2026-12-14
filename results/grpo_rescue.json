@@ -1,0 +1,41 @@
+{
+  "sft_assisted_grpo": {
+    "model_name": "HuggingFaceTB/SmolLM2-135M-Instruct",
+    "steps": 8,
+    "group_size": 4,
+    "initial_reward": 0.0,
+    "final_reward": 0.9,
+    "initial_valid_json_rate": 0.0,
+    "final_valid_json_rate": 1.0,
+    "mean_kl": 0.9169,
+    "elapsed_sec": 70.9,
+    "pure_rl": false,
+    "reward_mode": "dense_shaped"
+  },
+  "pure_rl_sparse": {
+    "model_name": "HuggingFaceTB/SmolLM2-135M-Instruct",
+    "steps": 8,
+    "group_size": 4,
+    "initial_reward": 0.0,
+    "final_reward": 0.0,
+    "initial_valid_json_rate": 0.0,
+    "final_valid_json_rate": 0.0,
+    "mean_kl": 0.0,
+    "elapsed_sec": 72.56,
+    "pure_rl": true,
+    "reward_mode": "sparse"
+  },
+  "pure_rl_dense_shaped": {
+    "model_name": "HuggingFaceTB/SmolLM2-135M-Instruct",
+    "steps": 8,
+    "group_size": 4,
+    "initial_reward": 0.0,
+    "final_reward": 0.1,
+    "initial_valid_json_rate": 0.0,
+    "final_valid_json_rate": 0.0,
+    "mean_kl": 0.0665,
+    "elapsed_sec": 71.23,
+    "pure_rl": true,
+    "reward_mode": "dense_shaped"
+  }
+}

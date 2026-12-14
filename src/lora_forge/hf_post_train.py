@@ -6,7 +6,7 @@ import copy
 import json
 import time
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 import torch
 import torch.nn as nn
@@ -49,6 +49,7 @@ class HFGRPOResult:
     mean_kl: float
     elapsed_sec: float
     pure_rl: bool = False
+    reward_mode: str = "dense_shaped"
 
 
 def run_hf_self_speculative(
@@ -171,26 +172,47 @@ def run_hf_self_speculative(
     )
 
 
-def _score_tool_reward(raw_text: str, expected_svc: str) -> tuple[float, bool]:
-    """Programmatic verifiable reward for DeepSeek-R1 style GRPO on tool JSON."""
-    reward = 0.0
+def _score_tool_reward(
+    raw_text: str,
+    expected_svc: str,
+    reward_mode: Literal["sparse", "dense_shaped"] = "dense_shaped",
+) -> tuple[float, bool]:
+    """Programmatic verifiable reward for GRPO (sparse exact-match vs dense shaped)."""
     valid_json = False
     candidate = raw_text.strip()
     if "{" in candidate and "}" in candidate:
         candidate = candidate[candidate.index("{") : candidate.index("}") + 1]
+    parsed: dict[str, Any] | None = None
     try:
         obj = json.loads(candidate)
         if isinstance(obj, dict):
             valid_json = True
-            reward += 0.45
-            if "tool" in obj and obj["tool"] in {"search_logs", "query_metrics"}:
-                reward += 0.25
-            if obj.get("svc") == expected_svc:
-                reward += 0.30
+            parsed = obj
     except json.JSONDecodeError:
-        if "{" in raw_text and "tool" in raw_text:
-            reward += 0.1
-    return round(reward, 4), valid_json
+        parsed = None
+
+    if reward_mode == "sparse":
+        exact = bool(
+            parsed is not None
+            and parsed.get("tool") in {"search_logs", "query_metrics"}
+            and parsed.get("svc") == expected_svc
+        )
+        return (1.0 if exact else 0.0), valid_json
+
+    reward = 0.0
+    if "{" in raw_text:
+        reward += 0.10
+    if '"tool"' in raw_text or "'tool'" in raw_text or "tool" in raw_text.lower():
+        reward += 0.12
+    if expected_svc in raw_text:
+        reward += 0.18
+    if parsed is not None:
+        reward += 0.25
+        if parsed.get("tool") in {"search_logs", "query_metrics"}:
+            reward += 0.15
+        if parsed.get("svc") == expected_svc:
+            reward += 0.20
+    return round(min(1.0, reward), 4), valid_json
 
 
 def run_hf_grpo_rlvr(
@@ -200,6 +222,7 @@ def run_hf_grpo_rlvr(
     lr: float = 2.0e-3,
     seed: int = 42,
     pure_rl: bool = False,
+    reward_mode: Literal["sparse", "dense_shaped"] = "dense_shaped",
 ) -> HFGRPOResult:
     """Run Group Relative Policy Optimization on HF SmolLM2-135M (SFT-assisted or pure RL)."""
     torch.manual_seed(seed)
@@ -248,7 +271,7 @@ def run_hf_grpo_rlvr(
             txt = str(
                 tokenizer.decode(out[0][enc["input_ids"].shape[1] :], skip_special_tokens=True)
             )
-            r, ok = _score_tool_reward(txt, svc)
+            r, ok = _score_tool_reward(txt, svc, reward_mode=reward_mode)
             rewards.append(r)
             valid_cnt += int(ok)
         return round(sum(rewards) / len(rewards), 4), round(valid_cnt / len(tasks), 4)
@@ -284,7 +307,7 @@ def run_hf_grpo_rlvr(
                     pad_token_id=tokenizer.pad_token_id,
                 )
                 txt = str(tokenizer.decode(gen[0][p_len:], skip_special_tokens=True))
-                rew, _ = _score_tool_reward(txt, svc)
+                rew, _ = _score_tool_reward(txt, svc, reward_mode=reward_mode)
                 rollouts.append((gen, rew))
 
         rews = torch.tensor([r for _, r in rollouts], dtype=torch.float32)
@@ -353,6 +376,7 @@ def run_hf_grpo_rlvr(
         mean_kl=round(sum(kl_values) / max(1, len(kl_values)), 4),
         elapsed_sec=elapsed,
         pure_rl=pure_rl,
+        reward_mode=reward_mode,
     )
 
 
@@ -361,7 +385,18 @@ def run_hf_grpo_ablation(
     group_size: int = 4,
     seed: int = 42,
 ) -> dict[str, HFGRPOResult]:
-    """Compare Pure On-Policy RL vs SFT-Assisted GRPO side-by-side on SmolLM2-135M."""
-    sft_assisted = run_hf_grpo_rlvr(steps=steps, group_size=group_size, seed=seed, pure_rl=False)
-    pure_rl = run_hf_grpo_rlvr(steps=steps, group_size=group_size, seed=seed, pure_rl=True)
-    return {"sft_assisted_grpo": sft_assisted, "pure_rl_grpo": pure_rl}
+    """Compare Sparse Pure-RL, Dense-Shaped Pure-RL, & SFT-Assisted GRPO side-by-side."""
+    sft_assisted = run_hf_grpo_rlvr(
+        steps=steps, group_size=group_size, seed=seed, pure_rl=False, reward_mode="dense_shaped"
+    )
+    pure_sparse = run_hf_grpo_rlvr(
+        steps=steps, group_size=group_size, seed=seed, pure_rl=True, reward_mode="sparse"
+    )
+    pure_shaped = run_hf_grpo_rlvr(
+        steps=steps, group_size=group_size, seed=seed, pure_rl=True, reward_mode="dense_shaped"
+    )
+    return {
+        "sft_assisted_grpo": sft_assisted,
+        "pure_rl_sparse": pure_sparse,
+        "pure_rl_dense_shaped": pure_shaped,
+    }

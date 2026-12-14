@@ -1,0 +1,150 @@
+{
+  "model_name": "HuggingFaceTB/SmolLM2-135M-Instruct",
+  "representation": "diff_hunk",
+  "train_tasks": 8,
+  "heldout_tasks": 4,
+  "sft_epochs": 6,
+  "dpo_epochs": 4,
+  "dpo_pairs_collected": 8,
+  "dpo_execution_rollouts": 24,
+  "dpo_initial_loss": 0.6931,
+  "dpo_final_loss": 0.2878,
+  "dpo_preference_acc": 1.0,
+  "dpo_reward_margin": 1.2593,
+  "base_eval": {
+    "arm": "HuggingFaceTB/SmolLM2-135M-Instruct (Base Diff-Hunk)",
+    "num_tasks": 4,
+    "mean_nll": 0.6991,
+    "perplexity": 2.01,
+    "json_valid_rate": 0.25,
+    "file_match_rate": 0.0,
+    "ast_valid_rate": 0.0,
+    "pytest_pass_rate": 0.0,
+    "mean_latency_ms": 8203.9,
+    "per_task": [
+      {
+        "task_id": "task_09_dag_topo",
+        "nll": 0.4673,
+        "json_valid": false,
+        "file_match": false,
+        "ast_valid": false,
+        "pytest_pass": false
+      },
+      {
+        "task_id": "task_10_json_patch",
+        "nll": 0.6101,
+        "json_valid": false,
+        "file_match": false,
+        "ast_valid": false,
+        "pytest_pass": false
+      },
+      {
+        "task_id": "task_11_chunk_splitter",
+        "nll": 0.9441,
+        "json_valid": true,
+        "file_match": false,
+        "ast_valid": false,
+        "pytest_pass": false
+      },
+      {
+        "task_id": "task_12_circuit_breaker",
+        "nll": 0.775,
+        "json_valid": false,
+        "file_match": false,
+        "ast_valid": false,
+        "pytest_pass": false
+      }
+    ]
+  },
+  "sft_eval": {
+    "arm": "HuggingFaceTB/SmolLM2-135M-Instruct (Stage-1 Diff-Hunk SFT)",
+    "num_tasks": 4,
+    "mean_nll": 0.4769,
+    "perplexity": 1.61,
+    "json_valid_rate": 0.5,
+    "file_match_rate": 0.5,
+    "ast_valid_rate": 0.25,
+    "pytest_pass_rate": 0.0,
+    "mean_latency_ms": 7363.3,
+    "per_task": [
+      {
+        "task_id": "task_09_dag_topo",
+        "nll": 0.243,
+        "json_valid": false,
+        "file_match": false,
+        "ast_valid": false,
+        "pytest_pass": false
+      },
+      {
+        "task_id": "task_10_json_patch",
+        "nll": 0.4938,
+        "json_valid": false,
+        "file_match": false,
+        "ast_valid": false,
+        "pytest_pass": false
+      },
+      {
+        "task_id": "task_11_chunk_splitter",
+        "nll": 0.7028,
+        "json_valid": true,
+        "file_match": true,
+        "ast_valid": false,
+        "pytest_pass": false
+      },
+      {
+        "task_id": "task_12_circuit_breaker",
+        "nll": 0.468,
+        "json_valid": true,
+        "file_match": true,
+        "ast_valid": true,
+        "pytest_pass": false
+      }
+    ]
+  },
+  "dpo_eval": {
+    "arm": "HuggingFaceTB/SmolLM2-135M-Instruct (Stage-2 Execution-DPO)",
+    "num_tasks": 4,
+    "mean_nll": 0.4649,
+    "perplexity": 1.59,
+    "json_valid_rate": 0.0,
+    "file_match_rate": 0.0,
+    "ast_valid_rate": 0.0,
+    "pytest_pass_rate": 0.0,
+    "mean_latency_ms": 8889.9,
+    "per_task": [
+      {
+        "task_id": "task_09_dag_topo",
+        "nll": 0.2386,
+        "json_valid": false,
+        "file_match": false,
+        "ast_valid": false,
+        "pytest_pass": false
+      },
+      {
+        "task_id": "task_10_json_patch",
+        "nll": 0.491,
+        "json_valid": false,
+        "file_match": false,
+        "ast_valid": false,
+        "pytest_pass": false
+      },
+      {
+        "task_id": "task_11_chunk_splitter",
+        "nll": 0.6768,
+        "json_valid": false,
+        "file_match": false,
+        "ast_valid": false,
+        "pytest_pass": false
+      },
+      {
+        "task_id": "task_12_circuit_breaker",
+        "nll": 0.4532,
+        "json_valid": false,
+        "file_match": false,
+        "ast_valid": false,
+        "pytest_pass": false
+      }
+    ]
+  },
+  "total_sec": 739.39
+}
