@@ -97,8 +97,20 @@ def run_continuous_batch_benchmark(
     prefix_block_tokens: int = 8,
 ) -> ServingComparisonReport:
     """Compare Naive Static Batching vs Iteration-Level Continuous Batching + Prefix Cache."""
+    if not requests:
+        return ServingComparisonReport(
+            num_requests=0,
+            prefix_token_hits=0,
+            prefix_hit_rate=0.0,
+            static_forward_token_ops=0,
+            continuous_forward_token_ops=0,
+            padding_waste_eliminated_pct=0.0,
+            static_tokens_per_sec=0.0,
+            continuous_tokens_per_sec=0.0,
+            compute_ops_reduction_x=1.0,
+            total_generated_tokens=0,
+        )
     model.eval()
-    total_gen_budget = sum(r.max_new_tokens for r in requests)
 
     # --- Baseline: Naive Static Batching (uniform padded matrix up to max_prompt + max_gen) ---
     max_prompt = max(len(r.prompt_ids) for r in requests)
@@ -138,7 +150,7 @@ def run_continuous_batch_benchmark(
             # Admit newly arrived requests immediately at this iteration boundary
             while pending and pending[0].arrival_step <= step_idx:
                 req = pending.pop(0)
-                cached_kv, prefix_len = prefix_cache.lookup(req.prompt_ids)
+                cached_kv, prefix_len = prefix_cache.lookup(req.prompt_ids[:-1])
                 if cached_kv is not None and prefix_len < len(req.prompt_ids):
                     tail = req.prompt_ids[prefix_len:]
                     prefix_token_hits += prefix_len
@@ -184,7 +196,7 @@ def run_continuous_batch_benchmark(
     cont_sec = max(1e-6, time.perf_counter() - t_cont0)
     eliminated_pct = round((1.0 - (cont_ops / max(1, static_ops))) * 100.0, 2)
     static_tps = round(static_generated / static_sec, 1)
-    cont_tps = round(max(completed_tokens, total_gen_budget) / cont_sec, 1)
+    cont_tps = round(completed_tokens / cont_sec, 1)
 
     return ServingComparisonReport(
         num_requests=len(requests),

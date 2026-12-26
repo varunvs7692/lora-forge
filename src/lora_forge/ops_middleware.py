@@ -24,6 +24,18 @@ class LoraMetricsRegistry:
         self.auth_rejections = 0
         self.rate_limited = 0
 
+    def inc_generated_tokens(self, count: int) -> None:
+        with self._lock:
+            self.generated_tokens_total += count
+
+    def inc_auth_rejection(self) -> None:
+        with self._lock:
+            self.auth_rejections += 1
+
+    def inc_rate_limited(self) -> None:
+        with self._lock:
+            self.rate_limited += 1
+
     def observe(self, method: str, path: str, status: int, sec: float) -> None:
         with self._lock:
             self.requests[(method, path, status)] += 1
@@ -83,30 +95,34 @@ class LoraSecurityMiddleware(BaseHTTPMiddleware):
             if auth.lower().startswith("bearer ")
             else request.headers.get("x-api-key", "").strip()
         )
-        return hmac.compare_digest(tok, self.api_key)
+        return hmac.compare_digest(tok.encode("utf-8"), self.api_key.encode("utf-8"))
 
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
         raw_path = request.url.path
         if raw_path == "/metrics":
             if not self._authorized(request):
-                self.registry.auth_rejections += 1
+                self.registry.inc_auth_rejection()
                 return JSONResponse(status_code=401, content={"detail": "Unauthorized"})
             return PlainTextResponse(self.registry.render(), media_type="text/plain; version=0.0.4")
 
         remaining = self.rate_limit_rpm
         if request.method != "OPTIONS" and raw_path.startswith("/api/"):
             if not self._authorized(request):
-                self.registry.auth_rejections += 1
+                self.registry.inc_auth_rejection()
                 return JSONResponse(status_code=401, content={"detail": "Unauthorized"})
 
             key = request.client.host if request.client else "local"
             now = time.monotonic()
             with self._lock:
+                if len(self._hits) > 1024:
+                    stale = [k for k, dq in self._hits.items() if not dq or now - dq[-1] >= 60.0]
+                    for k in stale:
+                        del self._hits[k]
                 q = self._hits[key]
                 while q and now - q[0] >= 60.0:
                     q.popleft()
                 if len(q) >= self.rate_limit_rpm:
-                    self.registry.rate_limited += 1
+                    self.registry.inc_rate_limited()
                     return JSONResponse(
                         status_code=429,
                         headers={"Retry-After": "60", "X-RateLimit-Remaining": "0"},

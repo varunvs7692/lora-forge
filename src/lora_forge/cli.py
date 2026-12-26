@@ -163,7 +163,7 @@ def hf_post_train_cmd(
     spec_tokens: Annotated[int, typer.Option(help="Tokens for Self-Speculative HF decode.")] = 20,
     grpo_steps: Annotated[int, typer.Option(help="GRPO steps on real SmolLM2-135M.")] = 4,
 ) -> None:
-    """Run real HF Layer-Skip Self-Speculative Decoding and Verifiable-Reward GRPO."""
+    """Run real HF Layer-Skip Self-Speculative Decoding and SFT-Assisted GRPO."""
     from lora_forge.hf_post_train import run_hf_grpo_rlvr, run_hf_self_speculative
 
     spec = run_hf_self_speculative(max_new_tokens=spec_tokens, draft_layers=24, gamma=4)
@@ -171,7 +171,7 @@ def hf_post_train_cmd(
         f"[cyan]HF Self-Speculative ({spec.draft_layers}/{spec.full_layers} layers):[/cyan] {spec}"
     )
     grpo = run_hf_grpo_rlvr(steps=grpo_steps, group_size=3)
-    console.print(f"[green]HF GRPO (RLVR):[/green] {grpo}")
+    console.print(f"[green]HF SFT-Assisted GRPO (RLVR):[/green] {grpo}")
 
 
 @app.command("flash-serve")

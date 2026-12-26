@@ -77,6 +77,26 @@ def test_continuous_batching_prefix_cache_reduces_ops() -> None:
     assert report.compute_ops_reduction_x > 1.3
 
 
+def test_continuous_batching_edge_cases() -> None:
+    torch.manual_seed(0)
+    m = NanoLLM(ModelConfig(vocab_size=128, d_model=64, n_heads=2, n_layers=2, d_ff=128))
+    empty = run_continuous_batch_benchmark(m, [], eos_id=3, prefix_block_tokens=8)
+    assert empty.num_requests == 0
+    assert empty.compute_ops_reduction_x == 1.0
+    assert empty.total_generated_tokens == 0
+
+    # Exact block-length prompts must never inflate prefix_hit_rate without reusing KV tokens.
+    prefix = [1, 5, 9, 13, 17, 21, 25, 29]
+    reqs = [
+        BatchRequest("exact1", prefix, max_new_tokens=3, arrival_step=0),
+        BatchRequest("exact2", prefix, max_new_tokens=3, arrival_step=0),
+        BatchRequest("longer", prefix + [31, 32], max_new_tokens=3, arrival_step=1),
+    ]
+    report = run_continuous_batch_benchmark(m, reqs, eos_id=3, prefix_block_tokens=8)
+    assert report.prefix_token_hits == 8
+    assert report.prefix_hit_rate == 1.0
+
+
 @pytest.mark.slow
 def test_tool_split_has_zero_entity_overlap_and_hf_self_speculative_exact() -> None:
     train_set, eval_set = build_structured_tool_split()

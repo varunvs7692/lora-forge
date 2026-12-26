@@ -110,7 +110,8 @@ def test_lora_research_summary_endpoint() -> None:
 def test_hf_grpo_pure_rl_ablation_slow() -> None:
     res = run_hf_grpo_ablation(steps=2, group_size=2)
     assert res["sft_assisted_grpo"].pure_rl is False
-    assert res["pure_rl_grpo"].pure_rl is True
+    assert res["pure_rl_sparse"].pure_rl is True
+    assert res["pure_rl_dense_shaped"].pure_rl is True
 
 
 @pytest.mark.slow

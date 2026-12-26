@@ -116,7 +116,7 @@ def create_app(
             max_new_tokens=req.max_new_tokens,
             use_cache=req.use_cache,
         )
-        metrics_reg.generated_tokens_total += len(text.split())
+        metrics_reg.inc_generated_tokens(len(text.split()))
         return {
             "prompt": req.prompt,
             "output": text,

@@ -1,4 +1,4 @@
-"""Real HuggingFace SmolLM2 Layer-Skip Self-Speculative Decoding & Verifiable-Reward GRPO."""
+"""Real HF SmolLM2 Layer-Skip Self-Speculative Decoding & GRPO (SFT-assisted / pure-RL ablation)."""
 
 from __future__ import annotations
 
@@ -37,7 +37,7 @@ class HFSelfSpeculativeResult:
 
 @dataclass(frozen=True)
 class HFGRPOResult:
-    """Real verifiable-reward GRPO metrics fine-tuning SmolLM2-135M-Instruct with LoRA."""
+    """Verifiable-reward GRPO metrics on SmolLM2-135M (SFT-assisted by default or pure RL)."""
 
     model_name: str
     steps: int
@@ -224,7 +224,12 @@ def run_hf_grpo_rlvr(
     pure_rl: bool = False,
     reward_mode: Literal["sparse", "dense_shaped"] = "dense_shaped",
 ) -> HFGRPOResult:
-    """Run Group Relative Policy Optimization on HF SmolLM2-135M (SFT-assisted or pure RL)."""
+    """Run GRPO on HF SmolLM2-135M (default: SFT-assisted, or pure RL when ``pure_rl=True``).
+
+    When ``pure_rl=False``, rollout ``g == 0`` is seeded with the gold JSON target (reward ``1.0``)
+    and an auxiliary ``0.1 * teacher_loss`` NLL term stabilizes cold-start optimization.
+    Evaluation runs on the same 2 prompts used during training (``auth-svc`` and ``api-gw``).
+    """
     torch.manual_seed(seed)
     t0 = time.perf_counter()
     tokenizer = AutoTokenizer.from_pretrained(model_name)
