@@ -2,12 +2,40 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
-import httpx
 from fastapi.testclient import TestClient
 
 from lora_forge.api import create_app
+
+
+async def _asgi_get_status(app: object, path: str, headers: list[tuple[bytes, bytes]]) -> int:
+    status = 0
+
+    async def receive() -> dict[str, object]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message: dict[str, object]) -> None:
+        nonlocal status
+        if message["type"] == "http.response.start":
+            status = int(message["status"])  # type: ignore[arg-type]
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode("ascii"),
+        "query_string": b"",
+        "headers": headers,
+        "client": ("127.0.0.1", 12345),
+        "server": ("testserver", 80),
+    }
+    await app(scope, receive, send)  # type: ignore[operator]
+    return status
 
 
 def test_lora_ops_middleware_and_gpu_model_card_dry_run(tmp_path: Path) -> None:
@@ -31,8 +59,7 @@ def test_lora_ops_middleware_and_gpu_model_card_dry_run(tmp_path: Path) -> None:
     assert client.get("/api/benchmark", headers=h).status_code == 200
     assert client.get("/api/benchmark", headers=h).status_code == 429
     assert client.get("/unmatched_lora_404").status_code == 404
-    raw_non_ascii = httpx.Headers([(b"x-api-key", b"caf\xe9")])
-    assert client.get("/api/benchmark", headers=raw_non_ascii).status_code == 401
+    assert asyncio.run(_asgi_get_status(app, "/api/benchmark", [(b"x-api-key", b"caf\xe9")])) == 401
 
     m = client.get("/metrics", headers=h)
     assert m.status_code == 200
