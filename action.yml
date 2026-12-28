@@ -1,0 +1,121 @@
+name: 'LoRA Forge Serving Check'
+description: 'Run LoRA Forge unified GQA + PagedKVCache + Continuous Prefix Batching benchmark on CPU and enforce minimum efficiency floors.'
+author: 'Varun Sahu'
+
+branding:
+  icon: 'cpu'
+  color: 'blue'
+
+inputs:
+  min-paged-savings:
+    description: 'Minimum required PagedKVCache memory savings factor (x).'
+    required: false
+    default: '4.0'
+  min-prefix-hit-rate:
+    description: 'Minimum required prefix KV-cache hit rate (0.0 - 1.0).'
+    required: false
+    default: '0.50'
+  python-version:
+    description: 'Python version used to run lora-forge.'
+    required: false
+    default: '3.11'
+
+outputs:
+  passed:
+    description: 'Whether all serving efficiency floors passed (true/false).'
+    value: ${{ steps.bench.outputs.passed }}
+  kv-head-reduction-x:
+    description: 'GQA KV head reduction multiplier.'
+    value: ${{ steps.bench.outputs.kv_head_reduction_x }}
+  paged-memory-savings-x:
+    description: 'PagedKVCache memory savings multiplier.'
+    value: ${{ steps.bench.outputs.paged_memory_savings_x }}
+  padding-waste-eliminated-pct:
+    description: 'Percentage of padding compute eliminated by continuous batching.'
+    value: ${{ steps.bench.outputs.padding_waste_eliminated_pct }}
+  compute-ops-reduction-x:
+    description: 'Token forward-op reduction multiplier from continuous prefix batching.'
+    value: ${{ steps.bench.outputs.compute_ops_reduction_x }}
+  prefix-hit-rate:
+    description: 'Prefix KV-cache hit rate (0.0 - 1.0).'
+    value: ${{ steps.bench.outputs.prefix_hit_rate }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v7
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Install CPU PyTorch and lora-forge
+      shell: bash
+      run: |
+        python -m pip install --upgrade pip
+        pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
+        if [ -f "${{ github.action_path }}/pyproject.toml" ]; then
+          pip install --no-cache-dir "${{ github.action_path }}"
+        else
+          pip install --no-cache-dir "git+https://github.com/varunvs7692/lora-forge"
+        fi
+
+    - name: Run unified serving efficiency check
+      id: bench
+      shell: bash
+      env:
+        MIN_PAGED_SAVINGS: ${{ inputs.min-paged-savings }}
+        MIN_PREFIX_HIT_RATE: ${{ inputs.min-prefix-hit-rate }}
+      run: |
+        set -euo pipefail
+        loraforge unified-serve --json > "${RUNNER_TEMP}/lora_serve.json"
+        cat "${RUNNER_TEMP}/lora_serve.json"
+        python - <<'PY'
+        import json, os, pathlib, sys
+
+        data = json.loads(
+            pathlib.Path(os.environ["RUNNER_TEMP"], "lora_serve.json").read_text(encoding="utf-8")
+        )
+        min_paged = float(os.environ["MIN_PAGED_SAVINGS"])
+        min_prefix = float(os.environ["MIN_PREFIX_HIT_RATE"])
+
+        paged = float(data["paged_memory_savings_x"])
+        prefix = float(data["prefix_hit_rate"])
+        kv_red = float(data["kv_head_reduction_x"])
+        pad_cut = float(data["padding_waste_eliminated_pct"])
+        ops_red = float(data["compute_ops_reduction_x"])
+        tps = float(data["continuous_tokens_per_sec"])
+
+        violations: list[str] = []
+        if paged < min_paged:
+            violations.append(f"paged_memory_savings_x {paged:.2f} < {min_paged:.2f}")
+        if prefix < min_prefix:
+            violations.append(f"prefix_hit_rate {prefix:.2f} < {min_prefix:.2f}")
+        passed = not violations
+
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+            out.write(f"passed={'true' if passed else 'false'}\n")
+            out.write(f"kv_head_reduction_x={kv_red}\n")
+            out.write(f"paged_memory_savings_x={paged}\n")
+            out.write(f"padding_waste_eliminated_pct={pad_cut}\n")
+            out.write(f"compute_ops_reduction_x={ops_red}\n")
+            out.write(f"prefix_hit_rate={prefix}\n")
+
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summ:
+            status = "PASS" if passed else "FAIL"
+            summ.write(f"### LoRA Forge Serving Check — **{status}**\n\n")
+            summ.write("| Metric | Value |\n|---|---:|\n")
+            summ.write(f"| GQA KV Head Reduction | `{kv_red:.2f}x` |\n")
+            summ.write(f"| PagedKVCache Savings | `{paged:.2f}x` (floor `{min_paged:.2f}x`) |\n")
+            summ.write(f"| Prefix Cache Hit Rate | `{prefix:.2%}` (floor `{min_prefix:.2%}`) |\n")
+            summ.write(f"| Padding Waste Eliminated | `{pad_cut:.2f}%` |\n")
+            summ.write(f"| Compute Ops Reduction | `{ops_red:.2f}x` |\n")
+            summ.write(f"| Continuous Decode Throughput | `{tps:.1f} tok/s` |\n")
+            if violations:
+                summ.write("\n**Violations:**\n")
+                for v in violations:
+                    summ.write(f"- {v}\n")
+
+        if violations:
+            print("Violations:", "; ".join(violations), file=sys.stderr)
+            raise SystemExit(1)
+        PY

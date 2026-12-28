@@ -27,3 +27,25 @@ jobs:
         run: pytest -m "not slow" -v
       - name: Run LoRA & Quantization benchmark
         run: loraforge bench
+
+  dogfood-action:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Run LoRA Forge Serving Check action
+        id: dogfood
+        uses: ./
+        with:
+          min-paged-savings: '4.0'
+          min-prefix-hit-rate: '0.50'
+      - name: Assert action outputs
+        shell: bash
+        env:
+          PASSED: ${{ steps.dogfood.outputs.passed }}
+          PAGED: ${{ steps.dogfood.outputs.paged-memory-savings-x }}
+          PREFIX: ${{ steps.dogfood.outputs.prefix-hit-rate }}
+          KV_RED: ${{ steps.dogfood.outputs.kv-head-reduction-x }}
+        run: |
+          echo "passed=${PASSED} paged=${PAGED} prefix=${PREFIX} kv=${KV_RED}"
+          test "${PASSED}" = "true"
+          python -c "import os; assert float(os.environ['PAGED']) >= 4.0; assert float(os.environ['PREFIX']) >= 0.50; assert float(os.environ['KV_RED']) >= 2.0"

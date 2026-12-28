@@ -114,6 +114,21 @@ python scripts/train_gpu_qlora_hub.py --dry-run --out-dir artifacts/qlora_export
 python run.py serve --port 8002
 ```
 
+### Reusable GitHub Action Serving Check ([`action.yml`](action.yml))
+Fail any PR if GQA + `PagedKVCache` memory savings or prefix KV-cache hit rate regresses below your CI floor:
+
+```yaml
+jobs:
+  serving-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: varunvs7692/lora-forge@main
+        with:
+          min-paged-savings: '4.0'
+          min-prefix-hit-rate: '0.50'
+```
+
 ## What This Proves / What This Does NOT Prove
 
 | What Is Proven (Verified Locally) | What Is NOT Proven Here |
