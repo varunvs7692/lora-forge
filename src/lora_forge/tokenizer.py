@@ -48,13 +48,13 @@ class BPETokenizer:
     def vocab_size(self) -> int:
         return len(self.vocab)
 
-    @classmethod
-    def train(cls, corpus: list[str], vocab_size: int = 384) -> BPETokenizer:
-        """Learn BPE subword merge rules from a text corpus."""
-        vocab: dict[str, int] = {tok: i for i, tok in enumerate(cls.SPECIAL_TOKENS)}
+    @staticmethod
+    def _build_initial_word_freqs(
+        corpus: list[str],
+    ) -> tuple[Counter[tuple[str, ...]], set[str]]:
+        """Collect initial whitespace-prefixed word frequencies and character alphabet."""
         word_freqs: Counter[tuple[str, ...]] = Counter()
         chars: set[str] = set()
-
         for text in corpus:
             for chunk in text.split(" "):
                 piece = f" {chunk}" if chunk else " "
@@ -62,6 +62,59 @@ class BPETokenizer:
                 word_freqs[tuple(piece)] += 1
             # Ensure standalone space token exists
             chars.add(" ")
+        return word_freqs, chars
+
+    @staticmethod
+    def _count_symbol_pairs(
+        word_freqs: Counter[tuple[str, ...]],
+    ) -> Counter[tuple[str, str]]:
+        """Count adjacent symbol pairs weighted by word frequency."""
+        pair_counts: Counter[tuple[str, str]] = Counter()
+        for word, freq in word_freqs.items():
+            if len(word) < 2:
+                continue
+            for idx in range(len(word) - 1):
+                pair_counts[(word[idx], word[idx + 1])] += freq
+        return pair_counts
+
+    @staticmethod
+    def _merge_pair_in_word(
+        word: tuple[str, ...],
+        pair: tuple[str, str],
+        merged_tok: str,
+    ) -> tuple[str, ...]:
+        """Replace non-overlapping occurrences of `pair` in `word` with `merged_tok`."""
+        if len(word) < 2:
+            return word
+        merged_word: list[str] = []
+        i = 0
+        while i < len(word):
+            if i + 1 < len(word) and word[i] == pair[0] and word[i + 1] == pair[1]:
+                merged_word.append(merged_tok)
+                i += 2
+            else:
+                merged_word.append(word[i])
+                i += 1
+        return tuple(merged_word)
+
+    @classmethod
+    def _merge_pair_in_freqs(
+        cls,
+        word_freqs: Counter[tuple[str, ...]],
+        pair: tuple[str, str],
+        merged_tok: str,
+    ) -> Counter[tuple[str, ...]]:
+        """Apply one BPE merge rule across all frequency-table words."""
+        new_freqs: Counter[tuple[str, ...]] = Counter()
+        for word, freq in word_freqs.items():
+            new_freqs[cls._merge_pair_in_word(word, pair, merged_tok)] += freq
+        return new_freqs
+
+    @classmethod
+    def train(cls, corpus: list[str], vocab_size: int = 384) -> BPETokenizer:
+        """Learn BPE subword merge rules from a text corpus."""
+        vocab: dict[str, int] = {tok: i for i, tok in enumerate(cls.SPECIAL_TOKENS)}
+        word_freqs, chars = cls._build_initial_word_freqs(corpus)
 
         for ch in sorted(chars):
             if ch not in vocab:
@@ -69,13 +122,7 @@ class BPETokenizer:
 
         merges: list[tuple[str, str]] = []
         while len(vocab) < vocab_size:
-            pair_counts: Counter[tuple[str, str]] = Counter()
-            for word, freq in word_freqs.items():
-                if len(word) < 2:
-                    continue
-                for idx in range(len(word) - 1):
-                    pair_counts[(word[idx], word[idx + 1])] += freq
-
+            pair_counts = cls._count_symbol_pairs(word_freqs)
             if not pair_counts:
                 break
             best_pair, best_freq = max(
@@ -90,26 +137,7 @@ class BPETokenizer:
             if merged_tok not in vocab:
                 vocab[merged_tok] = len(vocab)
 
-            new_freqs: Counter[tuple[str, ...]] = Counter()
-            for word, freq in word_freqs.items():
-                if len(word) < 2:
-                    new_freqs[word] += freq
-                    continue
-                merged_word: list[str] = []
-                i = 0
-                while i < len(word):
-                    if (
-                        i + 1 < len(word)
-                        and word[i] == best_pair[0]
-                        and word[i + 1] == best_pair[1]
-                    ):
-                        merged_word.append(merged_tok)
-                        i += 2
-                    else:
-                        merged_word.append(word[i])
-                        i += 1
-                new_freqs[tuple(merged_word)] += freq
-            word_freqs = new_freqs
+            word_freqs = cls._merge_pair_in_freqs(word_freqs, best_pair, merged_tok)
 
         return cls(vocab=vocab, merges=merges)
 

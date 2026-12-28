@@ -89,6 +89,95 @@ class _ActiveSeq:
     generated: list[int]
 
 
+def _run_static_batch_baseline(
+    model: NanoLLM,
+    requests: list[BatchRequest],
+) -> tuple[int, int, float]:
+    """Run naive padded static batching baseline and return ops, generated count, and seconds."""
+    max_prompt = max(len(r.prompt_ids) for r in requests)
+    max_gen = max(r.max_new_tokens for r in requests)
+    static_ops = 0
+    static_generated = 0
+    t_static0 = time.perf_counter()
+    with torch.inference_mode():
+        # Static prefill pads all prompts to max_prompt
+        pad_prompts = [r.prompt_ids + [0] * (max_prompt - len(r.prompt_ids)) for r in requests]
+        inp = torch.tensor(pad_prompts, dtype=torch.long)
+        logits, kv = model(inp)
+        static_ops += len(requests) * max_prompt
+        cur_tokens = torch.argmax(logits[:, -1, :], dim=-1, keepdim=True)
+        for step in range(max_gen):
+            logits, kv = model(cur_tokens, past_kvs=kv)
+            static_ops += len(requests)
+            cur_tokens = torch.argmax(logits[:, -1, :], dim=-1, keepdim=True)
+            static_generated += sum(1 for r in requests if step < r.max_new_tokens)
+    return static_ops, static_generated, max(1e-6, time.perf_counter() - t_static0)
+
+
+def _admit_ready_requests(
+    model: NanoLLM,
+    pending: list[BatchRequest],
+    active: list[_ActiveSeq],
+    prefix_cache: PrefixKVBlockCache,
+    step_idx: int,
+) -> tuple[int, int]:
+    """Admit arrived requests at this iteration boundary using prefix KV cache when available."""
+    ops_delta = 0
+    prefix_hits_delta = 0
+    while pending and pending[0].arrival_step <= step_idx:
+        req = pending.pop(0)
+        cached_kv, prefix_len = prefix_cache.lookup(req.prompt_ids[:-1])
+        if cached_kv is not None and prefix_len < len(req.prompt_ids):
+            tail = req.prompt_ids[prefix_len:]
+            prefix_hits_delta += prefix_len
+            p_inp = torch.tensor([tail], dtype=torch.long)
+            logits, seq_kv = model(p_inp, past_kvs=cached_kv)
+            ops_delta += len(tail)
+        else:
+            p_inp = torch.tensor([req.prompt_ids], dtype=torch.long)
+            logits, seq_kv = model(p_inp)
+            ops_delta += len(req.prompt_ids)
+            prefix_cache.insert(req.prompt_ids, seq_kv)
+
+        first_tok = int(torch.argmax(logits[0, -1]).item())
+        active.append(
+            _ActiveSeq(
+                req=req,
+                kv_cache=seq_kv,
+                next_token=first_tok,
+                generated=[first_tok],
+            )
+        )
+    return ops_delta, prefix_hits_delta
+
+
+def _step_active_sequences(
+    model: NanoLLM,
+    active: list[_ActiveSeq],
+    eos_id: int,
+) -> tuple[list[_ActiveSeq], int, int]:
+    """Run one decode iteration across non-finished active sequences."""
+    still_active: list[_ActiveSeq] = []
+    ops_delta = 0
+    completed_delta = 0
+    for seq in active:
+        if seq.next_token == eos_id or len(seq.generated) >= seq.req.max_new_tokens:
+            completed_delta += len(seq.generated)
+            continue
+        step_inp = torch.tensor([[seq.next_token]], dtype=torch.long)
+        logits, new_kv = model(step_inp, past_kvs=seq.kv_cache)
+        ops_delta += 1
+        tok = int(torch.argmax(logits[0, -1]).item())
+        seq.kv_cache = new_kv
+        seq.next_token = tok
+        seq.generated.append(tok)
+        if tok == eos_id or len(seq.generated) >= seq.req.max_new_tokens:
+            completed_delta += len(seq.generated)
+        else:
+            still_active.append(seq)
+    return still_active, ops_delta, completed_delta
+
+
 def run_continuous_batch_benchmark(
     model: NanoLLM,
     requests: list[BatchRequest],
@@ -112,30 +201,8 @@ def run_continuous_batch_benchmark(
         )
     model.eval()
 
-    # --- Baseline: Naive Static Batching (uniform padded matrix up to max_prompt + max_gen) ---
-    max_prompt = max(len(r.prompt_ids) for r in requests)
-    max_gen = max(r.max_new_tokens for r in requests)
-    static_ops = 0
-    static_generated = 0
-    t_static0 = time.perf_counter()
-    with torch.inference_mode():
-        # Static prefill pads all prompts to max_prompt
-        pad_prompts = [r.prompt_ids + [0] * (max_prompt - len(r.prompt_ids)) for r in requests]
-        inp = torch.tensor(pad_prompts, dtype=torch.long)
-        logits, kv = model(inp)
-        static_ops += len(requests) * max_prompt
-        cur_tokens = torch.argmax(logits[:, -1, :], dim=-1, keepdim=True)
-        for step in range(max_gen):
-            logits, kv = model(cur_tokens, past_kvs=kv)
-            static_ops += len(requests)
-            nxt = torch.argmax(logits[:, -1, :], dim=-1, keepdim=True)
-            cur_tokens = nxt
-            for r in requests:
-                if step < r.max_new_tokens:
-                    static_generated += 1
-    static_sec = max(1e-6, time.perf_counter() - t_static0)
+    static_ops, static_generated, static_sec = _run_static_batch_baseline(model, requests)
 
-    # --- Iteration-Level Continuous Batching + Prefix KV Cache ---
     prefix_cache = PrefixKVBlockCache(block_tokens=prefix_block_tokens)
     pending = sorted(requests, key=lambda r: r.arrival_step)
     active: list[_ActiveSeq] = []
@@ -147,50 +214,15 @@ def run_continuous_batch_benchmark(
     t_cont0 = time.perf_counter()
     with torch.inference_mode():
         while pending or active:
-            # Admit newly arrived requests immediately at this iteration boundary
-            while pending and pending[0].arrival_step <= step_idx:
-                req = pending.pop(0)
-                cached_kv, prefix_len = prefix_cache.lookup(req.prompt_ids[:-1])
-                if cached_kv is not None and prefix_len < len(req.prompt_ids):
-                    tail = req.prompt_ids[prefix_len:]
-                    prefix_token_hits += prefix_len
-                    p_inp = torch.tensor([tail], dtype=torch.long)
-                    logits, seq_kv = model(p_inp, past_kvs=cached_kv)
-                    cont_ops += len(tail)
-                else:
-                    p_inp = torch.tensor([req.prompt_ids], dtype=torch.long)
-                    logits, seq_kv = model(p_inp)
-                    cont_ops += len(req.prompt_ids)
-                    prefix_cache.insert(req.prompt_ids, seq_kv)
+            admit_ops, hit_delta = _admit_ready_requests(
+                model, pending, active, prefix_cache, step_idx
+            )
+            cont_ops += admit_ops
+            prefix_token_hits += hit_delta
 
-                first_tok = int(torch.argmax(logits[0, -1]).item())
-                active.append(
-                    _ActiveSeq(
-                        req=req,
-                        kv_cache=seq_kv,
-                        next_token=first_tok,
-                        generated=[first_tok],
-                    )
-                )
-
-            # One decode iteration across active non-finished requests only
-            still_active: list[_ActiveSeq] = []
-            for seq in active:
-                if seq.next_token == eos_id or len(seq.generated) >= seq.req.max_new_tokens:
-                    completed_tokens += len(seq.generated)
-                    continue
-                step_inp = torch.tensor([[seq.next_token]], dtype=torch.long)
-                logits, new_kv = model(step_inp, past_kvs=seq.kv_cache)
-                cont_ops += 1
-                tok = int(torch.argmax(logits[0, -1]).item())
-                seq.kv_cache = new_kv
-                seq.next_token = tok
-                seq.generated.append(tok)
-                if tok == eos_id or len(seq.generated) >= seq.req.max_new_tokens:
-                    completed_tokens += len(seq.generated)
-                else:
-                    still_active.append(seq)
-            active = still_active
+            active, step_ops, done_delta = _step_active_sequences(model, active, eos_id)
+            cont_ops += step_ops
+            completed_tokens += done_delta
             step_idx += 1
 
     cont_sec = max(1e-6, time.perf_counter() - t_cont0)
