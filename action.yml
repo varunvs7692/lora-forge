@@ -70,13 +70,20 @@ runs:
         loraforge unified-serve --json > "${RUNNER_TEMP}/lora_serve.json"
         cat "${RUNNER_TEMP}/lora_serve.json"
         python - <<'PY'
-        import json, os, pathlib, sys
+        import json, math, os, pathlib, sys
 
         data = json.loads(
             pathlib.Path(os.environ["RUNNER_TEMP"], "lora_serve.json").read_text(encoding="utf-8")
         )
         min_paged = float(os.environ["MIN_PAGED_SAVINGS"])
         min_prefix = float(os.environ["MIN_PREFIX_HIT_RATE"])
+
+        if not math.isfinite(min_paged) or min_paged < 0.0:
+            print(f"Invalid min-paged-savings: {min_paged!r} (must be finite and >= 0.0)", file=sys.stderr)
+            raise SystemExit(1)
+        if not math.isfinite(min_prefix) or not (0.0 <= min_prefix <= 1.0):
+            print(f"Invalid min-prefix-hit-rate: {min_prefix!r} (must be finite in [0.0, 1.0])", file=sys.stderr)
+            raise SystemExit(1)
 
         paged = float(data["paged_memory_savings_x"])
         prefix = float(data["prefix_hit_rate"])
