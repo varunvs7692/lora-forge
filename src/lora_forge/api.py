@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
+import re
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -48,11 +51,56 @@ _DEFAULT_CORS_ORIGINS = [
 ]
 
 
+_DNS_HOST_RE = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$"
+)
+
+
+def _is_valid_origin_host(host: str) -> bool:
+    """Return True when host is a valid IP literal or RFC DNS hostname."""
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return bool(len(host) <= 253 and _DNS_HOST_RE.fullmatch(host))
+
+
+def _validate_origin_item(item: str) -> str:
+    """Validate a single CORS origin ('*' or bare http(s)://host[:port])."""
+    if "\r" in item or "\n" in item:
+        raise ValueError("LORA_CORS_ORIGINS entries must not contain CR/LF characters.")
+    cleaned = item.strip()
+    if not cleaned or cleaned == "*":
+        return cleaned
+    if any(ch.isspace() for ch in cleaned):
+        raise ValueError(f"Invalid origin in LORA_CORS_ORIGINS: {cleaned!r}")
+    try:
+        parsed = urlsplit(cleaned)
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Invalid origin in LORA_CORS_ORIGINS: {cleaned!r}") from exc
+    has_extra = any((parsed.username, parsed.password, parsed.path, parsed.query, parsed.fragment))
+    host = parsed.hostname
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not host
+        or not _is_valid_origin_host(host)
+        or has_extra
+    ):
+        raise ValueError(f"Invalid origin in LORA_CORS_ORIGINS: {cleaned!r}")
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError(f"Invalid origin port in LORA_CORS_ORIGINS: {cleaned!r}")
+    return cleaned
+
+
 def _parse_cors_origins(raw: str) -> list[str]:
     """Parse LORA_CORS_ORIGINS from a JSON string array or comma-separated list."""
     stripped = raw.strip()
     if not stripped:
         return list(_DEFAULT_CORS_ORIGINS)
+    if stripped.startswith("{"):
+        raise ValueError("LORA_CORS_ORIGINS JSON value must be a list of strings.")
     if stripped.startswith("["):
         try:
             parsed = json.loads(stripped)
@@ -60,8 +108,10 @@ def _parse_cors_origins(raw: str) -> list[str]:
             raise ValueError(f"Invalid JSON array in LORA_CORS_ORIGINS: {exc}") from exc
         if not isinstance(parsed, list) or not all(isinstance(item, str) for item in parsed):
             raise ValueError("LORA_CORS_ORIGINS JSON value must be a list of strings.")
-        return [item.strip() for item in parsed if item.strip()]
-    return [item.strip() for item in stripped.split(",") if item.strip()]
+        items = parsed
+    else:
+        items = stripped.split(",")
+    return [cleaned for raw_item in items if (cleaned := _validate_origin_item(raw_item))]
 
 
 def create_app(

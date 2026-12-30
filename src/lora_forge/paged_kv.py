@@ -69,10 +69,30 @@ class PagedKVCache:
         v_new: torch.Tensor,
     ) -> None:
         """Write `[n_kv_heads, seq_len, head_dim]` into physical paged blocks for `seq_id`."""
-        table = self.page_tables.setdefault(seq_id, [])
+        if not (0 <= layer_idx < self.num_layers):
+            raise ValueError(
+                f"layer_idx {layer_idx} out of range for num_layers={self.num_layers}"
+            )
+        if (
+            k_new.ndim != 3
+            or v_new.shape != k_new.shape
+            or k_new.size(0) != self.n_kv_heads
+            or k_new.size(2) != self.head_dim
+        ):
+            raise ValueError(
+                f"Expected k_new/v_new shape ({self.n_kv_heads}, seq_len, {self.head_dim}), "
+                f"got {tuple(k_new.shape)} and {tuple(v_new.shape)}"
+            )
         cur_len = self.seq_lengths.get(seq_id, 0)
         n_new = k_new.size(1)
+        existing = self.page_tables.get(seq_id, [])
+        total_len = cur_len + n_new
+        required_blocks = (total_len + self.block_size - 1) // self.block_size if total_len else 0
+        need_new = max(0, required_blocks - len(existing))
+        if need_new > len(self.free_blocks):
+            raise MemoryError("PagedKVCache out of physical KV blocks.")
 
+        table = self.page_tables.setdefault(seq_id, [])
         for offset in range(n_new):
             pos = cur_len + offset
             logical_blk = pos // self.block_size

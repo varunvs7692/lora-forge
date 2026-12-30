@@ -226,10 +226,12 @@ _VALID_TOOL_NAMES = frozenset({"search_logs", "query_metrics"})
 def _parse_tool_json(raw_text: str) -> dict[str, Any] | None:
     """Extract and parse the first braced JSON object from raw model output."""
     candidate = raw_text.strip()
-    if "{" in candidate and "}" in candidate:
-        candidate = candidate[candidate.index("{") : candidate.index("}") + 1]
+    start = candidate.find("{")
     try:
-        obj = json.loads(candidate)
+        if start >= 0:
+            obj, _ = json.JSONDecoder().raw_decode(candidate, start)
+        else:
+            obj = json.loads(candidate)
     except json.JSONDecodeError:
         return None
     return obj if isinstance(obj, dict) else None

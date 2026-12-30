@@ -56,6 +56,11 @@ def test_reward_shaping_distinguishes_sparse_from_dense_partial_credit() -> None
     assert _score_tool_reward(
         '{"tool": "bad_tool", "svc": "other"}', "auth-svc", reward_mode="dense_shaped"
     ) == (0.47, True)
+    nested = '{"tool": "search_logs", "svc": "auth-svc", "meta": {"env": "prod"}}'
+    assert _score_tool_reward(nested, "auth-svc", reward_mode="sparse") == (1.0, True)
+    assert _score_tool_reward(nested, "auth-svc", reward_mode="dense_shaped") == (1.0, True)
+    trailing = 'Result: {"tool": "query_metrics", "svc": "auth-svc"} note: {extra}'
+    assert _score_tool_reward(trailing, "auth-svc", reward_mode="sparse") == (1.0, True)
 
 
 def test_pretraining_scaling_law_tracks_flops_and_loss() -> None:

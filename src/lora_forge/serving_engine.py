@@ -145,6 +145,21 @@ def _gather_paged_past_kvs(
     return gathered
 
 
+def _validate_paged_kv(model: NanoLLM, paged_kv: PagedKVCache) -> None:
+    """Ensure PagedKVCache geometry matches the active NanoLLM configuration."""
+    exp_kv_heads = model.cfg.n_kv_heads or model.cfg.n_heads
+    exp_head_dim = model.cfg.d_model // model.cfg.n_heads
+    if paged_kv.num_layers != model.cfg.n_layers:
+        raise ValueError(
+            f"PagedKVCache num_layers={paged_kv.num_layers} != model n_layers={model.cfg.n_layers}"
+        )
+    if paged_kv.n_kv_heads != exp_kv_heads or paged_kv.head_dim != exp_head_dim:
+        raise ValueError(
+            f"PagedKVCache shape (n_kv_heads={paged_kv.n_kv_heads}, head_dim={paged_kv.head_dim}) "
+            f"!= model (n_kv_heads={exp_kv_heads}, head_dim={exp_head_dim})"
+        )
+
+
 def _append_paged_kvs(
     paged_kv: PagedKVCache,
     seq_id: str,
@@ -152,6 +167,8 @@ def _append_paged_kvs(
     start_offset: int = 0,
 ) -> None:
     """Append `[start_offset:]` slice of batch-1 K/V tensors into physical paged blocks."""
+    if len(kvs) != paged_kv.num_layers:
+        raise ValueError(f"Expected {paged_kv.num_layers} layer KV pairs, got {len(kvs)}")
     for layer_idx, (k_t, v_t) in enumerate(kvs):
         paged_kv.append_kv(
             seq_id,
@@ -168,30 +185,39 @@ def _admit_single_request(
     paged_kv: PagedKVCache | None,
 ) -> tuple[_ActiveSeq, int, int]:
     """Prefill one request using prefix cache and optional live PagedKVCache backing."""
-    if paged_kv is not None and req.request_id in paged_kv.page_tables:
-        raise ValueError(f"Duplicate active request_id in PagedKVCache: {req.request_id!r}")
+    if not req.prompt_ids:
+        raise ValueError(f"BatchRequest {req.request_id!r} must have non-empty prompt_ids.")
+    if paged_kv is not None:
+        _validate_paged_kv(model, paged_kv)
+        if req.request_id in paged_kv.page_tables:
+            raise ValueError(f"Duplicate active request_id in PagedKVCache: {req.request_id!r}")
 
-    cached_kv, prefix_len = prefix_cache.lookup(req.prompt_ids[:-1])
-    if cached_kv is not None and prefix_len < len(req.prompt_ids):
-        tail = req.prompt_ids[prefix_len:]
-        p_inp = torch.tensor([tail], dtype=torch.long)
-        if paged_kv is not None:
-            _append_paged_kvs(paged_kv, req.request_id, cached_kv)
-            past_kvs = _gather_paged_past_kvs(paged_kv, req.request_id)
-            logits, seq_kv = model(p_inp, past_kvs=past_kvs)
-            _append_paged_kvs(paged_kv, req.request_id, seq_kv, start_offset=prefix_len)
+    try:
+        cached_kv, prefix_len = prefix_cache.lookup(req.prompt_ids[:-1])
+        if cached_kv is not None and prefix_len < len(req.prompt_ids):
+            tail = req.prompt_ids[prefix_len:]
+            p_inp = torch.tensor([tail], dtype=torch.long)
+            if paged_kv is not None:
+                _append_paged_kvs(paged_kv, req.request_id, cached_kv)
+                past_kvs = _gather_paged_past_kvs(paged_kv, req.request_id)
+                logits, seq_kv = model(p_inp, past_kvs=past_kvs)
+                _append_paged_kvs(paged_kv, req.request_id, seq_kv, start_offset=prefix_len)
+            else:
+                logits, seq_kv = model(p_inp, past_kvs=cached_kv)
+            ops_delta = len(tail)
+            prefix_hits_delta = prefix_len
         else:
-            logits, seq_kv = model(p_inp, past_kvs=cached_kv)
-        ops_delta = len(tail)
-        prefix_hits_delta = prefix_len
-    else:
-        p_inp = torch.tensor([req.prompt_ids], dtype=torch.long)
-        logits, seq_kv = model(p_inp)
-        prefix_cache.insert(req.prompt_ids, seq_kv)
+            p_inp = torch.tensor([req.prompt_ids], dtype=torch.long)
+            logits, seq_kv = model(p_inp)
+            prefix_cache.insert(req.prompt_ids, seq_kv)
+            if paged_kv is not None:
+                _append_paged_kvs(paged_kv, req.request_id, seq_kv)
+            ops_delta = len(req.prompt_ids)
+            prefix_hits_delta = 0
+    except Exception:
         if paged_kv is not None:
-            _append_paged_kvs(paged_kv, req.request_id, seq_kv)
-        ops_delta = len(req.prompt_ids)
-        prefix_hits_delta = 0
+            paged_kv.free_sequence(req.request_id)
+        raise
 
     first_tok = int(torch.argmax(logits[0, -1]).item())
     seq = _ActiveSeq(
@@ -303,6 +329,10 @@ def _execute_continuous_batch(
             ),
             peak,
         )
+    if paged_kv is not None:
+        _validate_paged_kv(model, paged_kv)
+    if any(not req.prompt_ids for req in requests):
+        raise ValueError("All BatchRequest entries must have non-empty prompt_ids.")
     model.eval()
 
     static_ops, static_generated, static_sec = _run_static_batch_baseline(model, requests)
@@ -316,30 +346,36 @@ def _execute_continuous_batch(
     step_idx = 0
 
     t_cont0 = time.perf_counter()
-    with torch.inference_mode():
-        while pending or active:
-            admit_ops, hit_delta = _admit_ready_requests(
-                model,
-                pending,
-                active,
-                prefix_cache,
-                step_idx,
-                paged_kv=paged_kv,
-                peak=peak,
-            )
-            cont_ops += admit_ops
-            prefix_token_hits += hit_delta
+    try:
+        with torch.inference_mode():
+            while pending or active:
+                admit_ops, hit_delta = _admit_ready_requests(
+                    model,
+                    pending,
+                    active,
+                    prefix_cache,
+                    step_idx,
+                    paged_kv=paged_kv,
+                    peak=peak,
+                )
+                cont_ops += admit_ops
+                prefix_token_hits += hit_delta
 
-            active, step_ops, done_delta = _step_active_sequences(
-                model,
-                active,
-                eos_id,
-                paged_kv=paged_kv,
-                peak=peak,
-            )
-            cont_ops += step_ops
-            completed_tokens += done_delta
-            step_idx += 1
+                active, step_ops, done_delta = _step_active_sequences(
+                    model,
+                    active,
+                    eos_id,
+                    paged_kv=paged_kv,
+                    peak=peak,
+                )
+                cont_ops += step_ops
+                completed_tokens += done_delta
+                step_idx += 1
+    except Exception:
+        if paged_kv is not None:
+            for seq in active:
+                paged_kv.free_sequence(seq.req.request_id)
+        raise
 
     cont_sec = max(1e-6, time.perf_counter() - t_cont0)
     eliminated_pct = round((1.0 - (cont_ops / max(1, static_ops))) * 100.0, 2)

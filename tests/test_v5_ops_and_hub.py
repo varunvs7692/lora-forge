@@ -101,6 +101,10 @@ def test_cors_origins_env_json_and_csv_parsing(monkeypatch: pytest.MonkeyPatch) 
     ]
     assert _parse_cors_origins('["*"]') == ["*"]
     assert _parse_cors_origins("[]") == []
+    assert _parse_cors_origins('[\n  "http://127.0.0.1:3000",\n  "http://localhost:3000"\n]') == [
+        "http://127.0.0.1:3000",
+        "http://localhost:3000",
+    ]
     assert _parse_cors_origins("http://a.example, http://[::1]:3000 , ") == [
         "http://a.example",
         "http://[::1]:3000",
@@ -111,6 +115,27 @@ def test_cors_origins_env_json_and_csv_parsing(monkeypatch: pytest.MonkeyPatch) 
         "http://127.0.0.1:8002",
         "http://localhost:8002",
     ]
+    for bad_origin in (
+        '{"origins": ["http://localhost:3000"]}',
+        '"http://localhost:3000"',
+        "http://a.example,http://b.example]",
+        "http://a.example}",
+        "http://a.example\r\nX-Evil: 1",
+        '["http://a.example\\n"]',
+        '["not-a-url"]',
+        "http://a.example, not-a-url",
+        "http://localhost:3000/",
+        "http://localhost:3000/api",
+        "javascript:alert(1)",
+        "http://localhost:badport",
+        "http://localhost:0",
+        "http://user:pass@localhost:3000",
+        "http://a.example?x=1",
+        "http://a.example#frag",
+        "http://a b.example",
+    ):
+        with pytest.raises(ValueError, match="LORA_CORS_ORIGINS"):
+            _parse_cors_origins(bad_origin)
 
     # End-to-end middleware checks for Docker Compose JSON array and comma-separated formats.
     monkeypatch.setenv(

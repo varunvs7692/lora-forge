@@ -193,6 +193,139 @@ def test_live_paged_kv_decode_equivalence_and_reclamation() -> None:
             ],
             paged_kv=dup_paged,
         )
+    assert len(dup_paged.free_blocks) == 16
+    assert dup_paged.page_tables == {}
+    assert dup_paged.seq_lengths == {}
+
+    # Pre-existing sequence in pool is preserved when a batch collides with its request_id.
+    pre_paged = PagedKVCache(num_layers=2, num_blocks=16, block_size=4, n_kv_heads=2, head_dim=8)
+    with torch.inference_mode():
+        _, seed_kv = model(torch.tensor([prefix], dtype=torch.long))
+        _append_paged_kvs(pre_paged, "existing", seed_kv)
+    pre_free = len(pre_paged.free_blocks)
+    with pytest.raises(ValueError, match="Duplicate active request_id"):
+        run_continuous_batch_benchmark(
+            model,
+            [BatchRequest("existing", prefix + [1], max_new_tokens=4, arrival_step=0)],
+            paged_kv=pre_paged,
+        )
+    assert len(pre_paged.free_blocks) == pre_free
+    assert "existing" in pre_paged.page_tables
+
+    # Mid-admit and mid-decode MemoryError reclaim all physical blocks owned by the batch.
+    tiny_admit = PagedKVCache(num_layers=2, num_blocks=4, block_size=4, n_kv_heads=2, head_dim=8)
+    with pytest.raises(MemoryError):
+        run_continuous_batch_benchmark(model, reqs, eos_id=3, paged_kv=tiny_admit)
+    assert len(tiny_admit.free_blocks) == 4
+    assert tiny_admit.page_tables == {}
+    assert tiny_admit.seq_lengths == {}
+
+    tight_decode = PagedKVCache(num_layers=2, num_blocks=6, block_size=4, n_kv_heads=2, head_dim=8)
+    with pytest.raises(MemoryError):
+        run_continuous_batch_benchmark(
+            model,
+            [
+                BatchRequest("a", prefix + [11, 12], max_new_tokens=10, arrival_step=0),
+                BatchRequest("b", prefix + [19, 20, 21], max_new_tokens=10, arrival_step=0),
+            ],
+            eos_id=-1,
+            paged_kv=tight_decode,
+        )
+    assert len(tight_decode.free_blocks) == 6
+    assert tight_decode.page_tables == {}
+    assert tight_decode.seq_lengths == {}
+
+    # Immediate EOS and max_new_tokens=0 reclaim blocks cleanly.
+    zero_paged = PagedKVCache(num_layers=2, num_blocks=16, block_size=4, n_kv_heads=2, head_dim=8)
+    run_continuous_batch_benchmark(
+        model,
+        [BatchRequest("z0", prefix + [1], max_new_tokens=0, arrival_step=0)],
+        paged_kv=zero_paged,
+    )
+    assert len(zero_paged.free_blocks) == 16
+    assert zero_paged.page_tables == {}
+
+    with torch.inference_mode():
+        first_logits, _ = model(torch.tensor([prefix + [11, 12]], dtype=torch.long))
+        imm_eos = int(torch.argmax(first_logits[0, -1]).item())
+    eos_paged = PagedKVCache(num_layers=2, num_blocks=16, block_size=4, n_kv_heads=2, head_dim=8)
+    run_continuous_batch_benchmark(
+        model,
+        [BatchRequest("e0", prefix + [11, 12], max_new_tokens=10, arrival_step=0)],
+        eos_id=imm_eos,
+        paged_kv=eos_paged,
+    )
+    assert len(eos_paged.free_blocks) == 16
+    assert eos_paged.page_tables == {}
+
+    # Geometry mismatch and empty prompt_ids fail cleanly without leaking blocks.
+    for bad_paged in (
+        PagedKVCache(num_layers=3, num_blocks=16, block_size=4, n_kv_heads=2, head_dim=8),
+        PagedKVCache(num_layers=2, num_blocks=16, block_size=4, n_kv_heads=4, head_dim=8),
+        PagedKVCache(num_layers=2, num_blocks=16, block_size=4, n_kv_heads=2, head_dim=16),
+    ):
+        with pytest.raises(ValueError, match="PagedKVCache"):
+            run_continuous_batch_benchmark(model, reqs, paged_kv=bad_paged)
+        assert len(bad_paged.free_blocks) == 16
+        assert bad_paged.page_tables == {}
+
+    empty_prompt_paged = PagedKVCache(
+        num_layers=2, num_blocks=16, block_size=4, n_kv_heads=2, head_dim=8
+    )
+    with pytest.raises(ValueError, match="non-empty prompt_ids"):
+        run_continuous_batch_benchmark(
+            model,
+            [BatchRequest("empty_p", [], max_new_tokens=4, arrival_step=0)],
+            paged_kv=empty_prompt_paged,
+        )
+    assert len(empty_prompt_paged.free_blocks) == 16
+    assert empty_prompt_paged.page_tables == {}
+
+    # Direct PagedKVCache.append_kv rejects out-of-range layers, bad shapes, and atomic OOM.
+    atomic_paged = PagedKVCache(
+        num_layers=2, num_blocks=1, block_size=4, n_kv_heads=2, head_dim=8
+    )
+    k_ok = torch.randn(2, 5, 8)
+    v_ok = torch.randn(2, 5, 8)
+    with pytest.raises(MemoryError):
+        atomic_paged.append_kv("oom", layer_idx=0, k_new=k_ok, v_new=v_ok)
+    assert len(atomic_paged.free_blocks) == 1
+    assert atomic_paged.page_tables == {}
+    with pytest.raises(ValueError, match="layer_idx"):
+        atomic_paged.append_kv("bad_l", layer_idx=2, k_new=k_ok[:, :1, :], v_new=v_ok[:, :1, :])
+    with pytest.raises(ValueError, match="Expected k_new/v_new shape"):
+        atomic_paged.append_kv(
+            "bad_s", layer_idx=0, k_new=torch.randn(1, 1, 8), v_new=v_ok[:, :1, :]
+        )
+
+    # Prefix-hit admission + decode produces exact logit equivalence vs contiguous KV-cache.
+    pc_c = PrefixKVBlockCache(block_tokens=8)
+    pc_p = PrefixKVBlockCache(block_tokens=8)
+    hit_paged = PagedKVCache(num_layers=2, num_blocks=16, block_size=4, n_kv_heads=2, head_dim=8)
+    with torch.inference_mode():
+        _, seed_kv = model(torch.tensor([prefix + [11, 12]], dtype=torch.long))
+        pc_c.insert(prefix + [11, 12], seed_kv)
+        pc_p.insert(prefix + [11, 12], seed_kv)
+        cached_c, plen_c = pc_c.lookup(prefix + [19, 20])
+        cached_p, plen_p = pc_p.lookup(prefix + [19, 20])
+        assert cached_c is not None and cached_p is not None and plen_c == plen_p == 8
+        tail_inp = torch.tensor([[19, 20, 21]], dtype=torch.long)
+        logits_hc, kv_hc = model(tail_inp, past_kvs=cached_c)
+        _append_paged_kvs(hit_paged, "hit", cached_p)
+        logits_hp, kv_hp = model(tail_inp, past_kvs=_gather_paged_past_kvs(hit_paged, "hit"))
+        _append_paged_kvs(hit_paged, "hit", kv_hp, start_offset=plen_p)
+        assert torch.allclose(logits_hp, logits_hc, atol=1e-6)
+        tok = int(torch.argmax(logits_hc[0, -1]).item())
+        for _ in range(6):
+            step_t = torch.tensor([[tok]], dtype=torch.long)
+            logits_hc, kv_hc = model(step_t, past_kvs=kv_hc)
+            pl = hit_paged.seq_lengths["hit"]
+            logits_hp, new_hp = model(step_t, past_kvs=_gather_paged_past_kvs(hit_paged, "hit"))
+            _append_paged_kvs(hit_paged, "hit", new_hp, start_offset=pl)
+            assert torch.allclose(logits_hp, logits_hc, atol=1e-6)
+            tok = int(torch.argmax(logits_hc[0, -1]).item())
+    hit_paged.free_sequence("hit")
+    assert len(hit_paged.free_blocks) == 16
 
 
 def test_flywheel_disjoint_split_and_json_parser(tmp_path: Path) -> None:
