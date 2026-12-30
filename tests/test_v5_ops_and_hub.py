@@ -5,9 +5,10 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
-from lora_forge.api import create_app
+from lora_forge.api import _parse_cors_origins, create_app
 
 
 async def _asgi_get_status(app: object, path: str, headers: list[tuple[bytes, bytes]]) -> int:
@@ -86,3 +87,80 @@ def test_cors_disables_credentials_for_wildcard() -> None:
     assert r_ok.headers.get("access-control-allow-credentials") == "true"
     r_bad = c_local.get("/health", headers={"Origin": "https://evil.example"})
     assert "access-control-allow-origin" not in r_bad.headers
+
+
+def test_cors_origins_env_json_and_csv_parsing(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Exhaustive unit checks for JSON-array, CSV, wildcard, blank, and IPv6 cases.
+    assert _parse_cors_origins('["http://127.0.0.1:3000","http://localhost:3000"]') == [
+        "http://127.0.0.1:3000",
+        "http://localhost:3000",
+    ]
+    assert _parse_cors_origins(' ["http://a.example", "  ", "http://b.example"] ') == [
+        "http://a.example",
+        "http://b.example",
+    ]
+    assert _parse_cors_origins('["*"]') == ["*"]
+    assert _parse_cors_origins("[]") == []
+    assert _parse_cors_origins("http://a.example, http://[::1]:3000 , ") == [
+        "http://a.example",
+        "http://[::1]:3000",
+    ]
+    assert _parse_cors_origins("   ") == [
+        "http://127.0.0.1:3000",
+        "http://localhost:3000",
+        "http://127.0.0.1:8002",
+        "http://localhost:8002",
+    ]
+
+    # End-to-end middleware checks for Docker Compose JSON array and comma-separated formats.
+    monkeypatch.setenv(
+        "LORA_CORS_ORIGINS",
+        '["http://127.0.0.1:3000","http://localhost:3000"]',
+    )
+    c_json = TestClient(create_app())
+    r_3000 = c_json.get("/health", headers={"Origin": "http://127.0.0.1:3000"})
+    assert r_3000.headers.get("access-control-allow-origin") == "http://127.0.0.1:3000"
+    assert r_3000.headers.get("access-control-allow-credentials") == "true"
+    r_localhost = c_json.get("/health", headers={"Origin": "http://localhost:3000"})
+    assert r_localhost.headers.get("access-control-allow-origin") == "http://localhost:3000"
+    assert (
+        "access-control-allow-origin"
+        not in c_json.get("/health", headers={"Origin": "https://evil.example"}).headers
+    )
+
+    monkeypatch.setenv("LORA_CORS_ORIGINS", "http://a.example, http://[::1]:3000 , ")
+    c_csv = TestClient(create_app())
+    assert (
+        c_csv.get("/health", headers={"Origin": "http://a.example"}).headers.get(
+            "access-control-allow-origin"
+        )
+        == "http://a.example"
+    )
+    assert (
+        c_csv.get("/health", headers={"Origin": "http://[::1]:3000"}).headers.get(
+            "access-control-allow-origin"
+        )
+        == "http://[::1]:3000"
+    )
+    assert (
+        "access-control-allow-origin"
+        not in c_csv.get("/health", headers={"Origin": "http://localhost:3000"}).headers
+    )
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    [
+        '["http://127.0.0.1:3000"',
+        "[not-json]",
+        '["http://127.0.0.1:3000", 123]',
+        '[{"origin": "http://127.0.0.1:3000"}]',
+    ],
+)
+def test_cors_origins_rejects_malformed_json_arrays(
+    monkeypatch: pytest.MonkeyPatch,
+    bad_value: str,
+) -> None:
+    monkeypatch.setenv("LORA_CORS_ORIGINS", bad_value)
+    with pytest.raises(ValueError, match="LORA_CORS_ORIGINS"):
+        create_app()

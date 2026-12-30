@@ -5,10 +5,14 @@ from __future__ import annotations
 import hashlib
 import time
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
 
 from lora_forge.model import NanoLLM
+
+if TYPE_CHECKING:
+    from lora_forge.paged_kv import PagedKVCache
 
 
 @dataclass
@@ -84,9 +88,24 @@ class PrefixKVBlockCache:
 @dataclass
 class _ActiveSeq:
     req: BatchRequest
-    kv_cache: list[tuple[torch.Tensor, torch.Tensor]]
+    kv_cache: list[tuple[torch.Tensor, torch.Tensor]] | None
     next_token: int
     generated: list[int]
+
+
+@dataclass
+class _PagedPoolPeak:
+    allocated_blocks: int = 0
+    active_seqs: int = 0
+    logical_tokens: int = 0
+
+    def update(self, paged_kv: PagedKVCache) -> None:
+        allocated = sum(len(t) for t in paged_kv.page_tables.values())
+        logical = sum(paged_kv.seq_lengths.values())
+        if (allocated, logical) > (self.allocated_blocks, self.logical_tokens):
+            self.allocated_blocks = allocated
+            self.active_seqs = len(paged_kv.page_tables)
+            self.logical_tokens = logical
 
 
 def _run_static_batch_baseline(
@@ -114,47 +133,126 @@ def _run_static_batch_baseline(
     return static_ops, static_generated, max(1e-6, time.perf_counter() - t_static0)
 
 
+def _gather_paged_past_kvs(
+    paged_kv: PagedKVCache,
+    seq_id: str,
+) -> list[tuple[torch.Tensor, torch.Tensor]]:
+    """Reconstruct per-layer batch-1 past KV tuples from physical PagedKVCache blocks."""
+    gathered: list[tuple[torch.Tensor, torch.Tensor]] = []
+    for layer_idx in range(paged_kv.num_layers):
+        k_t, v_t = paged_kv.gather_kv(seq_id, layer_idx=layer_idx)
+        gathered.append((k_t.unsqueeze(0), v_t.unsqueeze(0)))
+    return gathered
+
+
+def _append_paged_kvs(
+    paged_kv: PagedKVCache,
+    seq_id: str,
+    kvs: list[tuple[torch.Tensor, torch.Tensor]],
+    start_offset: int = 0,
+) -> None:
+    """Append `[start_offset:]` slice of batch-1 K/V tensors into physical paged blocks."""
+    for layer_idx, (k_t, v_t) in enumerate(kvs):
+        paged_kv.append_kv(
+            seq_id,
+            layer_idx=layer_idx,
+            k_new=k_t[0, :, start_offset:, :],
+            v_new=v_t[0, :, start_offset:, :],
+        )
+
+
+def _admit_single_request(
+    model: NanoLLM,
+    req: BatchRequest,
+    prefix_cache: PrefixKVBlockCache,
+    paged_kv: PagedKVCache | None,
+) -> tuple[_ActiveSeq, int, int]:
+    """Prefill one request using prefix cache and optional live PagedKVCache backing."""
+    if paged_kv is not None and req.request_id in paged_kv.page_tables:
+        raise ValueError(f"Duplicate active request_id in PagedKVCache: {req.request_id!r}")
+
+    cached_kv, prefix_len = prefix_cache.lookup(req.prompt_ids[:-1])
+    if cached_kv is not None and prefix_len < len(req.prompt_ids):
+        tail = req.prompt_ids[prefix_len:]
+        p_inp = torch.tensor([tail], dtype=torch.long)
+        if paged_kv is not None:
+            _append_paged_kvs(paged_kv, req.request_id, cached_kv)
+            past_kvs = _gather_paged_past_kvs(paged_kv, req.request_id)
+            logits, seq_kv = model(p_inp, past_kvs=past_kvs)
+            _append_paged_kvs(paged_kv, req.request_id, seq_kv, start_offset=prefix_len)
+        else:
+            logits, seq_kv = model(p_inp, past_kvs=cached_kv)
+        ops_delta = len(tail)
+        prefix_hits_delta = prefix_len
+    else:
+        p_inp = torch.tensor([req.prompt_ids], dtype=torch.long)
+        logits, seq_kv = model(p_inp)
+        prefix_cache.insert(req.prompt_ids, seq_kv)
+        if paged_kv is not None:
+            _append_paged_kvs(paged_kv, req.request_id, seq_kv)
+        ops_delta = len(req.prompt_ids)
+        prefix_hits_delta = 0
+
+    first_tok = int(torch.argmax(logits[0, -1]).item())
+    seq = _ActiveSeq(
+        req=req,
+        kv_cache=None if paged_kv is not None else seq_kv,
+        next_token=first_tok,
+        generated=[first_tok],
+    )
+    return seq, ops_delta, prefix_hits_delta
+
+
 def _admit_ready_requests(
     model: NanoLLM,
     pending: list[BatchRequest],
     active: list[_ActiveSeq],
     prefix_cache: PrefixKVBlockCache,
     step_idx: int,
+    paged_kv: PagedKVCache | None = None,
+    peak: _PagedPoolPeak | None = None,
 ) -> tuple[int, int]:
     """Admit arrived requests at this iteration boundary using prefix KV cache when available."""
     ops_delta = 0
     prefix_hits_delta = 0
     while pending and pending[0].arrival_step <= step_idx:
         req = pending.pop(0)
-        cached_kv, prefix_len = prefix_cache.lookup(req.prompt_ids[:-1])
-        if cached_kv is not None and prefix_len < len(req.prompt_ids):
-            tail = req.prompt_ids[prefix_len:]
-            prefix_hits_delta += prefix_len
-            p_inp = torch.tensor([tail], dtype=torch.long)
-            logits, seq_kv = model(p_inp, past_kvs=cached_kv)
-            ops_delta += len(tail)
-        else:
-            p_inp = torch.tensor([req.prompt_ids], dtype=torch.long)
-            logits, seq_kv = model(p_inp)
-            ops_delta += len(req.prompt_ids)
-            prefix_cache.insert(req.prompt_ids, seq_kv)
-
-        first_tok = int(torch.argmax(logits[0, -1]).item())
-        active.append(
-            _ActiveSeq(
-                req=req,
-                kv_cache=seq_kv,
-                next_token=first_tok,
-                generated=[first_tok],
-            )
-        )
+        seq, req_ops, req_hits = _admit_single_request(model, req, prefix_cache, paged_kv)
+        if paged_kv is not None and peak is not None:
+            peak.update(paged_kv)
+        active.append(seq)
+        ops_delta += req_ops
+        prefix_hits_delta += req_hits
     return ops_delta, prefix_hits_delta
+
+
+def _step_single_sequence(
+    model: NanoLLM,
+    seq: _ActiveSeq,
+    paged_kv: PagedKVCache | None,
+) -> int:
+    """Decode one token for `seq`, reading/appending live PagedKVCache when configured."""
+    step_inp = torch.tensor([[seq.next_token]], dtype=torch.long)
+    if paged_kv is not None:
+        past_len = paged_kv.seq_lengths[seq.req.request_id]
+        past_kvs = _gather_paged_past_kvs(paged_kv, seq.req.request_id)
+        logits, new_kv = model(step_inp, past_kvs=past_kvs)
+        _append_paged_kvs(paged_kv, seq.req.request_id, new_kv, start_offset=past_len)
+    else:
+        logits, new_kv = model(step_inp, past_kvs=seq.kv_cache)
+        seq.kv_cache = new_kv
+    tok = int(torch.argmax(logits[0, -1]).item())
+    seq.next_token = tok
+    seq.generated.append(tok)
+    return tok
 
 
 def _step_active_sequences(
     model: NanoLLM,
     active: list[_ActiveSeq],
     eos_id: int,
+    paged_kv: PagedKVCache | None = None,
+    peak: _PagedPoolPeak | None = None,
 ) -> tuple[list[_ActiveSeq], int, int]:
     """Run one decode iteration across non-finished active sequences."""
     still_active: list[_ActiveSeq] = []
@@ -163,41 +261,47 @@ def _step_active_sequences(
     for seq in active:
         if seq.next_token == eos_id or len(seq.generated) >= seq.req.max_new_tokens:
             completed_delta += len(seq.generated)
+            if paged_kv is not None:
+                paged_kv.free_sequence(seq.req.request_id)
             continue
-        step_inp = torch.tensor([[seq.next_token]], dtype=torch.long)
-        logits, new_kv = model(step_inp, past_kvs=seq.kv_cache)
+        tok = _step_single_sequence(model, seq, paged_kv)
+        if paged_kv is not None and peak is not None:
+            peak.update(paged_kv)
         ops_delta += 1
-        tok = int(torch.argmax(logits[0, -1]).item())
-        seq.kv_cache = new_kv
-        seq.next_token = tok
-        seq.generated.append(tok)
         if tok == eos_id or len(seq.generated) >= seq.req.max_new_tokens:
             completed_delta += len(seq.generated)
+            if paged_kv is not None:
+                paged_kv.free_sequence(seq.req.request_id)
         else:
             still_active.append(seq)
     return still_active, ops_delta, completed_delta
 
 
-def run_continuous_batch_benchmark(
+def _execute_continuous_batch(
     model: NanoLLM,
     requests: list[BatchRequest],
     *,
     eos_id: int = 3,
     prefix_block_tokens: int = 8,
-) -> ServingComparisonReport:
-    """Compare Naive Static Batching vs Iteration-Level Continuous Batching + Prefix Cache."""
+    paged_kv: PagedKVCache | None = None,
+) -> tuple[ServingComparisonReport, _PagedPoolPeak]:
+    """Execute static baseline vs continuous batching and return metrics plus peak paged stats."""
+    peak = _PagedPoolPeak()
     if not requests:
-        return ServingComparisonReport(
-            num_requests=0,
-            prefix_token_hits=0,
-            prefix_hit_rate=0.0,
-            static_forward_token_ops=0,
-            continuous_forward_token_ops=0,
-            padding_waste_eliminated_pct=0.0,
-            static_tokens_per_sec=0.0,
-            continuous_tokens_per_sec=0.0,
-            compute_ops_reduction_x=1.0,
-            total_generated_tokens=0,
+        return (
+            ServingComparisonReport(
+                num_requests=0,
+                prefix_token_hits=0,
+                prefix_hit_rate=0.0,
+                static_forward_token_ops=0,
+                continuous_forward_token_ops=0,
+                padding_waste_eliminated_pct=0.0,
+                static_tokens_per_sec=0.0,
+                continuous_tokens_per_sec=0.0,
+                compute_ops_reduction_x=1.0,
+                total_generated_tokens=0,
+            ),
+            peak,
         )
     model.eval()
 
@@ -215,12 +319,24 @@ def run_continuous_batch_benchmark(
     with torch.inference_mode():
         while pending or active:
             admit_ops, hit_delta = _admit_ready_requests(
-                model, pending, active, prefix_cache, step_idx
+                model,
+                pending,
+                active,
+                prefix_cache,
+                step_idx,
+                paged_kv=paged_kv,
+                peak=peak,
             )
             cont_ops += admit_ops
             prefix_token_hits += hit_delta
 
-            active, step_ops, done_delta = _step_active_sequences(model, active, eos_id)
+            active, step_ops, done_delta = _step_active_sequences(
+                model,
+                active,
+                eos_id,
+                paged_kv=paged_kv,
+                peak=peak,
+            )
             cont_ops += step_ops
             completed_tokens += done_delta
             step_idx += 1
@@ -230,7 +346,7 @@ def run_continuous_batch_benchmark(
     static_tps = round(static_generated / static_sec, 1)
     cont_tps = round(completed_tokens / cont_sec, 1)
 
-    return ServingComparisonReport(
+    report = ServingComparisonReport(
         num_requests=len(requests),
         prefix_token_hits=prefix_token_hits,
         prefix_hit_rate=round(prefix_cache.hits / max(1, prefix_cache.lookups), 3),
@@ -242,6 +358,26 @@ def run_continuous_batch_benchmark(
         compute_ops_reduction_x=round(static_ops / max(1, cont_ops), 2),
         total_generated_tokens=completed_tokens,
     )
+    return report, peak
+
+
+def run_continuous_batch_benchmark(
+    model: NanoLLM,
+    requests: list[BatchRequest],
+    *,
+    eos_id: int = 3,
+    prefix_block_tokens: int = 8,
+    paged_kv: PagedKVCache | None = None,
+) -> ServingComparisonReport:
+    """Compare Naive Static Batching vs Iteration-Level Continuous Batching + Prefix Cache."""
+    report, _ = _execute_continuous_batch(
+        model,
+        requests,
+        eos_id=eos_id,
+        prefix_block_tokens=prefix_block_tokens,
+        paged_kv=paged_kv,
+    )
+    return report
 
 
 @dataclass(frozen=True)
@@ -285,9 +421,6 @@ def run_unified_serving_benchmark(seed: int = 42) -> UnifiedServingReport:
         BatchRequest("r3", sys_prefix + [31, 32], max_new_tokens=8, arrival_step=1),
         BatchRequest("r4", sys_prefix + [41, 42, 43], max_new_tokens=10, arrival_step=2),
     ]
-    cb = run_continuous_batch_benchmark(gqa_model, reqs)
-
-    # Mirror live decoded K/V tensors into real PagedKVCache blocks to verify unified memory
     paged = PagedKVCache(
         num_layers=cfg.n_layers,
         num_blocks=64,
@@ -295,21 +428,28 @@ def run_unified_serving_benchmark(seed: int = 42) -> UnifiedServingReport:
         n_kv_heads=cfg.n_kv_heads or cfg.n_heads,
         head_dim=cfg.d_model // cfg.n_heads,
     )
-    with torch.inference_mode():
-        sample_inp = torch.tensor([reqs[1].prompt_ids], dtype=torch.long)
-        _, kvs = gqa_model(sample_inp)
-        for layer_idx, (k_t, v_t) in enumerate(kvs):
-            paged.append_kv("r2", layer_idx=layer_idx, k_new=k_t[0], v_new=v_t[0])
-    kv_stats = paged.stats("r2", max_seq_len=cfg.max_seq_len)
+    cb, peak = _execute_continuous_batch(gqa_model, reqs, paged_kv=paged)
+
+    elem_bytes = paged.k_pool.element_size()
+    per_tok_bytes = 2 * paged.num_layers * paged.n_kv_heads * paged.head_dim * elem_bytes
+    physical_cap = peak.allocated_blocks * paged.block_size
+    used_bytes = physical_cap * per_tok_bytes
+    contiguous_max_bytes = peak.active_seqs * cfg.max_seq_len * per_tok_bytes
+    savings_x = round(contiguous_max_bytes / max(1, used_bytes), 2) if used_bytes > 0 else 1.0
+    frag_pct = (
+        round(((physical_cap - peak.logical_tokens) / max(1, physical_cap)) * 100.0, 2)
+        if physical_cap > 0
+        else 0.0
+    )
 
     return UnifiedServingReport(
         n_heads=cfg.n_heads,
         n_kv_heads=cfg.n_kv_heads or cfg.n_heads,
         kv_head_reduction_x=round(cfg.n_heads / (cfg.n_kv_heads or cfg.n_heads), 2),
-        paged_kv_bytes_used=kv_stats.kv_bytes_used,
-        contiguous_max_bytes=kv_stats.contiguous_max_bytes,
-        paged_memory_savings_x=kv_stats.memory_savings_x,
-        internal_fragmentation_pct=kv_stats.internal_fragmentation_pct,
+        paged_kv_bytes_used=used_bytes,
+        contiguous_max_bytes=contiguous_max_bytes,
+        paged_memory_savings_x=savings_x,
+        internal_fragmentation_pct=frag_pct,
         prefix_hit_rate=cb.prefix_hit_rate,
         padding_waste_eliminated_pct=cb.padding_waste_eliminated_pct,
         compute_ops_reduction_x=cb.compute_ops_reduction_x,

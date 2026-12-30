@@ -44,6 +44,19 @@ def test_reward_shaping_distinguishes_sparse_from_dense_partial_credit() -> None
     assert r_s_full == 1.0
     assert r_d_full == 1.0
 
+    # Edge cases: non-dict JSON, reversed braces, wrong tool, wrong svc, uppercase TOOL substring.
+    assert _score_tool_reward("[1, 2, 3]", "auth-svc", reward_mode="sparse") == (0.0, False)
+    assert _score_tool_reward("} auth-svc TOOL {", "auth-svc", reward_mode="dense_shaped") == (
+        0.4,
+        False,
+    )
+    assert _score_tool_reward(
+        '{"tool": "bad_tool", "svc": "other"}', "auth-svc", reward_mode="sparse"
+    ) == (0.0, True)
+    assert _score_tool_reward(
+        '{"tool": "bad_tool", "svc": "other"}', "auth-svc", reward_mode="dense_shaped"
+    ) == (0.47, True)
+
 
 def test_pretraining_scaling_law_tracks_flops_and_loss() -> None:
     rep = run_pretraining_scaling_law(epochs=6, seed=42)

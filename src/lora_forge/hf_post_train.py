@@ -220,47 +220,59 @@ def run_hf_self_speculative(
     )
 
 
+_VALID_TOOL_NAMES = frozenset({"search_logs", "query_metrics"})
+
+
+def _parse_tool_json(raw_text: str) -> dict[str, Any] | None:
+    """Extract and parse the first braced JSON object from raw model output."""
+    candidate = raw_text.strip()
+    if "{" in candidate and "}" in candidate:
+        candidate = candidate[candidate.index("{") : candidate.index("}") + 1]
+    try:
+        obj = json.loads(candidate)
+    except json.JSONDecodeError:
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def _dense_tool_reward(
+    raw_text: str,
+    parsed: dict[str, Any] | None,
+    expected_svc: str,
+) -> float:
+    """Compute shaped partial-credit reward for verifiable JSON tool calls."""
+    reward = 0.0
+    if "{" in raw_text:
+        reward += 0.10
+    if "tool" in raw_text.lower():
+        reward += 0.12
+    if expected_svc in raw_text:
+        reward += 0.18
+    if parsed is not None:
+        reward += 0.25
+        if parsed.get("tool") in _VALID_TOOL_NAMES:
+            reward += 0.15
+        if parsed.get("svc") == expected_svc:
+            reward += 0.20
+    return round(min(1.0, reward), 4)
+
+
 def _score_tool_reward(
     raw_text: str,
     expected_svc: str,
     reward_mode: Literal["sparse", "dense_shaped"] = "dense_shaped",
 ) -> tuple[float, bool]:
     """Programmatic verifiable reward for GRPO (sparse exact-match vs dense shaped)."""
-    valid_json = False
-    candidate = raw_text.strip()
-    if "{" in candidate and "}" in candidate:
-        candidate = candidate[candidate.index("{") : candidate.index("}") + 1]
-    parsed: dict[str, Any] | None = None
-    try:
-        obj = json.loads(candidate)
-        if isinstance(obj, dict):
-            valid_json = True
-            parsed = obj
-    except json.JSONDecodeError:
-        parsed = None
-
+    parsed = _parse_tool_json(raw_text)
+    valid_json = parsed is not None
     if reward_mode == "sparse":
         exact = bool(
             parsed is not None
-            and parsed.get("tool") in {"search_logs", "query_metrics"}
+            and parsed.get("tool") in _VALID_TOOL_NAMES
             and parsed.get("svc") == expected_svc
         )
         return (1.0 if exact else 0.0), valid_json
-
-    reward = 0.0
-    if "{" in raw_text:
-        reward += 0.10
-    if '"tool"' in raw_text or "'tool'" in raw_text or "tool" in raw_text.lower():
-        reward += 0.12
-    if expected_svc in raw_text:
-        reward += 0.18
-    if parsed is not None:
-        reward += 0.25
-        if parsed.get("tool") in {"search_logs", "query_metrics"}:
-            reward += 0.15
-        if parsed.get("svc") == expected_svc:
-            reward += 0.20
-    return round(min(1.0, reward), 4), valid_json
+    return _dense_tool_reward(raw_text, parsed, expected_svc), valid_json
 
 
 def _eval_grpo_batch(
