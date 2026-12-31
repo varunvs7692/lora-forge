@@ -1,0 +1,23 @@
+name: Bug Report
+description: Report a reproducible bug in LoRA Forge
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment (OS / Python / PyTorch / lora-forge version)
+      placeholder: "Ubuntu 24.04 / Python 3.11 / torch 2.x / lora-forge 0.2.0"
+    validations:
+      required: true

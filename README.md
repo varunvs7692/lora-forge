@@ -137,3 +137,25 @@ jobs:
 | Held-out generalization (`0% -> 100%` unseen JSON valid / `66.7%` exact match on `hf-peft`, `eval_limit=6` of 8 unseen microservice prompts) and replay mixing restoring `100%` retention; `grpo-ablate` measures SFT-assisted vs Pure-RL collapse honestly (`0.90` SFT-assisted vs `0.10` dense-shaped pure RL vs `0.0` sparse pure RL at 8 steps, `G=4` in [`results/grpo_rescue.json`](results/grpo_rescue.json)). | Unseen generalization of HF GRPO (`run_hf_grpo_rlvr` injects `g == 0` gold rollout + `0.1 * teacher_loss` in default SFT-assisted mode and evaluates on the same 2 training prompts `auth-svc`/`api-gw`), or multi-GPU `7B+` QLoRA runs ([`scripts/train_gpu_qlora_hub.py`](scripts/train_gpu_qlora_hub.py) verified via `--dry-run` on CPU without a CUDA GPU). |
 | Live `PagedKVCache` block-table append/gather during decode inside `run_unified_serving_benchmark` (with logit/token equivalence vs contiguous KV-cache and full block reclamation) alongside `PrefixKVBlockCache` + iteration-level admission in `serving_engine.py`. | True fused tensor-batched CUDA PagedAttention kernels: active requests still step sequentially in eager Python, calling `gather_kv` (`torch.cat`) per layer to materialize contiguous K/V tensors for PyTorch attention. |
 | Honest small-scale empirical trends (`NanoLLM` `392K` params / `313` vocab, `results/*.json` checked into repo). | Production-scale laws or task pass rates: `scaling_law.json` fits 3 points (`76.4K–736.6K` params, `12,186` tokens), `precision_frontier.json` evaluates `4` samples, and `flywheel_dpo.json` (`8` train / `4` held-out tasks) achieves `0.0%` `pytest` pass rate on all arms (Stage-2 vanilla DPO collapses JSON validity `50% -> 0%`). |
+
+## Attribution, Citation & License
+
+Built and maintained by **Varun Sahu** ([@varunvs7692](https://github.com/varunvs7692)). Licensed under the **[Apache License, Version 2.0](LICENSE)** (see [`NOTICE`](NOTICE) and [`CITATION.cff`](CITATION.cff); earlier releases `<= v0.2.0` were distributed under MIT).
+
+If LoRA Forge helps your LLM experiments or serving stack, please keep attribution intact and feel free to embed this optional badge:
+
+```markdown
+[![Built with LoRA Forge](https://img.shields.io/badge/built%20with-LoRA%20Forge-6366f1)](https://github.com/varunvs7692/lora-forge)
+```
+
+```bibtex
+@software{sahu2026loraforge,
+  author  = {Sahu, Varun},
+  title   = {LoRA Forge},
+  year    = {2026},
+  version = {0.2.0},
+  url     = {https://github.com/varunvs7692/lora-forge}
+}
+```
+
+Contributions are welcome — see [`CONTRIBUTING.md`](CONTRIBUTING.md), [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md), and [`SECURITY.md`](SECURITY.md).
