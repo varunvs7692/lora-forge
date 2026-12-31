@@ -1,0 +1,78 @@
+name: LoRA Forge Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      publish_pypi:
+        description: 'Publish built distributions to PyPI via Trusted Publishing (OIDC).'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build & verify distributions
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      - name: Install build & twine
+        run: |
+          python -m pip install --upgrade pip
+          pip install --no-cache-dir build twine
+      - name: Verify tag matches package version
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          python - <<'PY'
+          import os, tomllib
+          tag_ver = os.environ["TAG_NAME"].removeprefix("v")
+          with open("pyproject.toml", "rb") as f:
+              pkg_ver = tomllib.load(f)["project"]["version"]
+          if tag_ver != pkg_ver:
+              raise SystemExit(
+                  f"Tag version {tag_ver!r} does not match pyproject.toml {pkg_ver!r}"
+              )
+          print(f"Verified release tag v{tag_ver} matches pyproject.toml version {pkg_ver}")
+          PY
+      - name: Build sdist and wheel
+        run: python -m build
+      - name: Validate distributions with twine
+        run: twine check dist/*
+      - name: Upload distribution artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: lora-forge-dist
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish to PyPI (OIDC)
+    needs: build
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.publish_pypi == true) ||
+      (startsWith(github.ref, 'refs/tags/v') && vars.ENABLE_PYPI_PUBLISH == 'true')
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Download distribution artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: lora-forge-dist
+          path: dist
+      - name: Publish package to PyPI via Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          print-hash: true

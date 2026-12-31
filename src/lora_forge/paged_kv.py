@@ -53,13 +53,69 @@ class PagedKVCache:
             (num_layers, num_blocks, n_kv_heads, block_size, head_dim), dtype=dtype
         )
         self.free_blocks: list[int] = list(range(num_blocks - 1, -1, -1))
+        self.block_ref_counts: dict[int, int] = {}
+        self.cow_copies: int = 0
         self.page_tables: dict[str, list[int]] = {}
         self.seq_lengths: dict[str, int] = {}
 
     def _alloc_block(self) -> int:
         if not self.free_blocks:
             raise MemoryError("PagedKVCache out of physical KV blocks.")
-        return self.free_blocks.pop()
+        blk = self.free_blocks.pop()
+        self.block_ref_counts[blk] = 1
+        return blk
+
+    def _release_block(self, blk: int) -> None:
+        refs = self.block_ref_counts.get(blk, 1) - 1
+        if refs <= 0:
+            self.block_ref_counts.pop(blk, None)
+            self.free_blocks.append(blk)
+        else:
+            self.block_ref_counts[blk] = refs
+
+    def shared_block_count(self) -> int:
+        """Return number of physical blocks currently shared by more than one sequence."""
+        return sum(1 for count in self.block_ref_counts.values() if count > 1)
+
+    def fork_sequence(self, src_seq_id: str, dst_seq_id: str) -> list[int]:
+        """Share `src_seq_id`'s physical KV blocks with `dst_seq_id` using Copy-on-Write."""
+        if src_seq_id not in self.page_tables:
+            raise KeyError(f"Unknown source sequence in PagedKVCache: {src_seq_id!r}")
+        if dst_seq_id in self.page_tables:
+            raise ValueError(f"Destination sequence already exists in PagedKVCache: {dst_seq_id!r}")
+        shared_table = list(self.page_tables[src_seq_id])
+        for blk in shared_table:
+            self.block_ref_counts[blk] = self.block_ref_counts.get(blk, 0) + 1
+        self.page_tables[dst_seq_id] = shared_table
+        self.seq_lengths[dst_seq_id] = self.seq_lengths.get(src_seq_id, 0)
+        return list(shared_table)
+
+    def _required_extra_blocks(self, seq_id: str, cur_len: int, n_new: int) -> int:
+        existing = self.page_tables.get(seq_id, [])
+        total_len = cur_len + n_new
+        required_blocks = (total_len + self.block_size - 1) // self.block_size if total_len else 0
+        need_fresh = max(0, required_blocks - len(existing))
+        touched = {
+            (cur_len + offset) // self.block_size
+            for offset in range(n_new)
+            if ((cur_len + offset) // self.block_size) < len(existing)
+        }
+        need_cow = sum(
+            1 for lb in touched if self.block_ref_counts.get(existing[lb], 1) > 1
+        )
+        return need_fresh + need_cow
+
+    def _cow_if_shared(self, table: list[int], logical_blk: int) -> int:
+        phys_blk = table[logical_blk]
+        if self.block_ref_counts.get(phys_blk, 1) > 1:
+            new_blk = self._alloc_block()
+            self.k_pool[:, new_blk].copy_(self.k_pool[:, phys_blk])
+            self.v_pool[:, new_blk].copy_(self.v_pool[:, phys_blk])
+            self._release_block(phys_blk)
+            table[logical_blk] = new_blk
+            self.cow_copies += 1
+            return new_blk
+        return phys_blk
 
     def append_kv(
         self,
@@ -85,11 +141,7 @@ class PagedKVCache:
             )
         cur_len = self.seq_lengths.get(seq_id, 0)
         n_new = k_new.size(1)
-        existing = self.page_tables.get(seq_id, [])
-        total_len = cur_len + n_new
-        required_blocks = (total_len + self.block_size - 1) // self.block_size if total_len else 0
-        need_new = max(0, required_blocks - len(existing))
-        if need_new > len(self.free_blocks):
+        if self._required_extra_blocks(seq_id, cur_len, n_new) > len(self.free_blocks):
             raise MemoryError("PagedKVCache out of physical KV blocks.")
 
         table = self.page_tables.setdefault(seq_id, [])
@@ -99,7 +151,7 @@ class PagedKVCache:
             slot = pos % self.block_size
             while logical_blk >= len(table):
                 table.append(self._alloc_block())
-            phys_blk = table[logical_blk]
+            phys_blk = self._cow_if_shared(table, logical_blk)
             self.k_pool[layer_idx, phys_blk, :, slot, :] = k_new[:, offset, :]
             self.v_pool[layer_idx, phys_blk, :, slot, :] = v_new[:, offset, :]
 
@@ -129,10 +181,11 @@ class PagedKVCache:
         return torch.cat(chunks_k, dim=1), torch.cat(chunks_v, dim=1)
 
     def free_sequence(self, seq_id: str) -> None:
-        """Return all physical blocks held by `seq_id` back to the free pool."""
+        """Return unshared physical blocks held by `seq_id` back to the free pool."""
         table = self.page_tables.pop(seq_id, [])
         self.seq_lengths.pop(seq_id, None)
-        self.free_blocks.extend(reversed(table))
+        for blk in reversed(table):
+            self._release_block(blk)
 
     def stats(self, seq_id: str, max_seq_len: int) -> BlockAllocationStats:
         """Compute memory footprint and internal fragmentation for `seq_id`."""

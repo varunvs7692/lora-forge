@@ -25,6 +25,7 @@ from lora_forge.evals import (
 from lora_forge.flash_attn import benchmark_flash_attention
 from lora_forge.flywheel_distill import load_lora_research_summary, save_lora_research_section
 from lora_forge.model import NanoLLM
+from lora_forge.openai_compat import register_openai_compat_routes
 from lora_forge.ops_middleware import LoraMetricsRegistry, LoraSecurityMiddleware
 from lora_forge.serving_engine import (
     BatchRequest,
@@ -226,5 +227,7 @@ def create_app(
             save_lora_research_section("unified_serving", rep)
             cached["unified_serving"] = rep
         return cached
+
+    register_openai_compat_routes(app, state, metrics_reg)
 
     return app
