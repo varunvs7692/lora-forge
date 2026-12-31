@@ -20,7 +20,9 @@ async def _asgi_get_status(app: object, path: str, headers: list[tuple[bytes, by
     async def send(message: dict[str, object]) -> None:
         nonlocal status
         if message["type"] == "http.response.start":
-            status = int(message["status"])  # type: ignore[arg-type]
+            raw_status = message["status"]
+            assert isinstance(raw_status, int)
+            status = raw_status
 
     scope = {
         "type": "http",

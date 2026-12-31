@@ -9,8 +9,8 @@ authors:
 repository-code: "https://github.com/varunvs7692/lora-forge"
 url: "https://github.com/varunvs7692/lora-forge"
 license: Apache-2.0
-version: "0.2.0"
-date-released: "2026-12-31"
+version: "0.2.1"
+date-released: "2027-01-01"
 keywords:
   - lora
   - pytorch

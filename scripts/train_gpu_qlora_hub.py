@@ -6,7 +6,7 @@ import argparse
 import json
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import torch
 import torch.nn.functional as F
@@ -82,7 +82,8 @@ def run_gpu_peft_pipeline(
     tok = AutoTokenizer.from_pretrained(model_name)
     if tok.pad_token_id is None:
         tok.pad_token = tok.eos_token
-    model: Any = AutoModelForCausalLM.from_pretrained(model_name, dtype=dtype).to(device)
+    model_loader: Any = cast(Any, AutoModelForCausalLM)
+    model: Any = model_loader.from_pretrained(model_name, dtype=dtype).to(device)
     inject_peft(model, method=method, rank=4, alpha=8.0, block_size=32)
     audit = audit_parameters(model)
     batches = _encode_minibatches(tok, train_set, batch_size=4)
@@ -94,7 +95,7 @@ def run_gpu_peft_pipeline(
     for step in range(steps):
         inp_t, mask_t, tgt_t = batches[step % len(batches)]
         inp_t, mask_t, tgt_t = inp_t.to(device), mask_t.to(device), tgt_t.to(device)
-        with torch.amp.autocast(
+        with torch.autocast(
             device_type=device, dtype=torch.bfloat16, enabled=(device == "cuda")
         ):
             logits = model(input_ids=inp_t, attention_mask=mask_t).logits

@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 
 from lora_forge.adapter_registry import LoRAAdapterRegistry
 from lora_forge.api import create_app
-from lora_forge.lora import inject_lora
+from lora_forge.lora import LoRALinear, inject_lora
 from lora_forge.openai_compat import DEFAULT_MODEL_ID
 from lora_forge.paged_kv import PagedKVCache
 
@@ -99,7 +99,9 @@ def test_lora_adapter_registry_isolation_and_validation() -> None:
     torch.manual_seed(7)
     model = TinyBlock()
     inject_lora(model, target_modules=("q_proj",), rank=2, alpha=4.0, dropout=0.0)
-    base_weight_before = model.q_proj.base.weight.clone()  # type: ignore[union-attr]
+    q_proj = model.q_proj
+    assert isinstance(q_proj, LoRALinear)
+    base_weight_before = q_proj.base.weight.clone()
     x = torch.randn(2, 8)
     y_init = model(x).detach().clone()
 
@@ -120,12 +122,12 @@ def test_lora_adapter_registry_isolation_and_validation() -> None:
     assert reg.active_adapter(model) == "tenant_a"
     y_adapted = model(x).detach().clone()
     assert not torch.allclose(y_adapted, y_init)
-    assert torch.equal(model.q_proj.base.weight, base_weight_before)  # type: ignore[union-attr]
+    assert torch.equal(q_proj.base.weight, base_weight_before)
 
     reg.deactivate(model)
     assert reg.active_adapter(model) is None
     assert torch.allclose(model(x).detach(), y_init)
-    assert torch.equal(model.q_proj.base.weight, base_weight_before)  # type: ignore[union-attr]
+    assert torch.equal(q_proj.base.weight, base_weight_before)
 
 
 def test_openai_compat_models_and_chat_completions() -> None:

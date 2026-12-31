@@ -140,7 +140,7 @@ jobs:
 
 ## Attribution, Citation & License
 
-Built and maintained by **Varun Sahu** ([@varunvs7692](https://github.com/varunvs7692)). Licensed under the **[Apache License, Version 2.0](LICENSE)** (see [`NOTICE`](NOTICE) and [`CITATION.cff`](CITATION.cff); earlier releases `<= v0.2.0` were distributed under MIT).
+Built and maintained by **Varun Sahu** ([@varunvs7692](https://github.com/varunvs7692)). Licensed under the **[Apache License, Version 2.0](LICENSE)** (see [`NOTICE`](NOTICE) and [`CITATION.cff`](CITATION.cff); earlier releases `<= v0.2.0` were distributed under MIT, and `>= v0.2.1` are licensed under Apache-2.0).
 
 If LoRA Forge helps your LLM experiments or serving stack, please keep attribution intact and feel free to embed this optional badge:
 
@@ -152,8 +152,8 @@ If LoRA Forge helps your LLM experiments or serving stack, please keep attributi
 @software{sahu2026loraforge,
   author  = {Sahu, Varun},
   title   = {LoRA Forge},
-  year    = {2026},
-  version = {0.2.0},
+  year    = {2026--2027},
+  version = {0.2.1},
   url     = {https://github.com/varunvs7692/lora-forge}
 }
 ```
