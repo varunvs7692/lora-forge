@@ -4,6 +4,15 @@ All notable changes to **LoRA Forge** are documented in this file based on tagge
 
 ## [Unreleased]
 
+## [0.3.0] - 2027-01-02
+
+### Added
+- Optional Copy-on-Write prefix sharing (`enable_prefix_cow`) in `serving_engine.py` using `PagedKVCache.fork_sequence(...)`, exposing `cow_copies` and `peak_shared_blocks` telemetry with zero block leaks and exact greedy equivalence.
+- Optional `adapter_registry: LoRAAdapterRegistry | None = None` routing in `create_app` and `openai_compat.py`: registered adapters appear in `GET /v1/models` and are activated under an async lock with `try/finally` restoration in `POST /v1/chat/completions` (both JSON and SSE streaming).
+
+### Changed
+- Split `src/lora_forge/flywheel_distill.py` (`792L`) into `flywheel_io.py`, `flywheel_dpo.py`, and `flywheel_distill.py` with full backwards-compatible `__all__` re-exports.
+
 ## [0.2.1] - 2027-01-01
 
 ### Changed

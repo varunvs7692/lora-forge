@@ -175,3 +175,161 @@ def test_openai_compat_models_and_chat_completions() -> None:
     gen_res = client.post("/api/generate", json={"prompt": "hello world", "max_new_tokens": 8})
     assert gen_res.status_code == 200
     assert "output" in gen_res.json()
+
+
+def test_serving_engine_prefix_cow_equivalence_and_zero_leak() -> None:
+    from lora_forge.model import ModelConfig, NanoLLM
+    from lora_forge.serving_engine import (
+        BatchRequest,
+        run_continuous_batch_benchmark,
+        run_unified_serving_benchmark,
+    )
+
+    torch.manual_seed(42)
+    cfg = ModelConfig(
+        vocab_size=128,
+        d_model=64,
+        n_heads=4,
+        n_kv_heads=2,
+        n_layers=2,
+        d_ff=128,
+        max_seq_len=128,
+    )
+    model = NanoLLM(cfg)
+    model.eval()
+    prefix = [1, 10, 20, 30, 40, 50, 60, 70]
+    reqs = [
+        BatchRequest("a", prefix + [2, 3], max_new_tokens=5, arrival_step=0),
+        BatchRequest("b", prefix + [4, 5, 6], max_new_tokens=7, arrival_step=0),
+        BatchRequest("c", prefix + [7, 8], max_new_tokens=4, arrival_step=1),
+    ]
+    paged_base = PagedKVCache(2, 32, 8, 2, 16)
+    rep_base = run_continuous_batch_benchmark(
+        model, reqs, paged_kv=paged_base, enable_prefix_cow=False
+    )
+    paged_cow = PagedKVCache(2, 32, 8, 2, 16)
+    rep_cow = run_continuous_batch_benchmark(
+        model, reqs, paged_kv=paged_cow, enable_prefix_cow=True
+    )
+
+    assert rep_cow.peak_shared_blocks >= 1
+    assert rep_base.peak_shared_blocks == 0
+    assert rep_cow.total_generated_tokens == rep_base.total_generated_tokens
+    assert rep_cow.prefix_token_hits == rep_base.prefix_token_hits
+    assert rep_cow.continuous_forward_token_ops == rep_base.continuous_forward_token_ops
+    assert len(paged_cow.free_blocks) == paged_cow.num_blocks
+    assert paged_cow.page_tables == {}
+
+    unified = run_unified_serving_benchmark()
+    assert unified.peak_shared_blocks >= 1
+
+
+def test_openai_compat_adapter_registry_routing_and_restoration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import FastAPI
+
+    import lora_forge.evals as evals_mod
+    from lora_forge.model import ModelConfig, NanoLLM
+    from lora_forge.openai_compat import register_openai_compat_routes
+    from lora_forge.ops_middleware import LoraMetricsRegistry
+    from lora_forge.tokenizer import BPETokenizer
+
+    torch.manual_seed(11)
+    tok = BPETokenizer()
+    tok.train(["tool: find error logs auth-svc status ok"], vocab_size=128)
+    model = NanoLLM(
+        ModelConfig(
+            vocab_size=max(128, tok.vocab_size),
+            d_model=32,
+            n_heads=4,
+            n_layers=1,
+            d_ff=64,
+            max_seq_len=64,
+        )
+    )
+    inject_lora(model, target_modules=("q_proj",), rank=2, alpha=4.0, dropout=0.0)
+
+    reg = LoRAAdapterRegistry()
+    reg.register(
+        "tenant_x",
+        {
+            "blocks.0.attn.q_proj.lora_A": torch.ones(2, 32) * 0.1,
+            "blocks.0.attn.q_proj.lora_B": torch.ones(32, 2) * 0.2,
+        },
+    )
+
+    seen_active: list[str | None] = []
+    real_gen = evals_mod._generate_answer
+
+    def _spy_gen(m: NanoLLM, t: BPETokenizer, p: str, **kw: object) -> tuple[str, float, float]:
+        seen_active.append(reg.active_adapter(m))
+        if "BOOM" in p:
+            raise RuntimeError("simulated error")
+        return real_gen(
+            m,
+            t,
+            p,
+            max_new_tokens=int(str(kw.get("max_new_tokens", 8))),
+            use_cache=bool(kw.get("use_cache", True)),
+        )
+
+    monkeypatch.setattr("lora_forge.openai_compat._generate_answer", _spy_gen)
+    app = FastAPI()
+    register_openai_compat_routes(
+        app, {"model": model, "tokenizer": tok}, LoraMetricsRegistry(), registry=reg
+    )
+    client = TestClient(app, raise_server_exceptions=False)
+
+    ids = [item["id"] for item in client.get("/v1/models").json()["data"]]
+    assert DEFAULT_MODEL_ID in ids
+    assert "tenant_x" in ids
+
+    r_ok = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "tenant_x",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 6,
+        },
+    )
+    assert r_ok.status_code == 200
+    assert seen_active[-1] == "tenant_x"
+    assert reg.active_adapter(model) is None
+
+    r_sse = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "tenant_x",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 6,
+            "stream": True,
+        },
+    )
+    assert r_sse.status_code == 200
+    assert "data: [DONE]" in r_sse.text
+    assert seen_active[-1] == "tenant_x"
+    assert reg.active_adapter(model) is None
+
+    r_err = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "tenant_x",
+            "messages": [{"role": "user", "content": "BOOM"}],
+            "max_tokens": 6,
+        },
+    )
+    assert r_err.status_code == 500
+    assert seen_active[-1] == "tenant_x"
+    assert reg.active_adapter(model) is None
+
+    r_base = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": DEFAULT_MODEL_ID,
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 6,
+        },
+    )
+    assert r_base.status_code == 200
+    assert seen_active[-1] is None

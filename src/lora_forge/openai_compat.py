@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 import uuid
@@ -12,6 +13,7 @@ from fastapi import FastAPI
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from lora_forge.adapter_registry import LoRAAdapterRegistry
 from lora_forge.evals import _generate_answer
 from lora_forge.model import NanoLLM
 from lora_forge.ops_middleware import LoraMetricsRegistry
@@ -81,35 +83,72 @@ def register_openai_compat_routes(
     app: FastAPI,
     state: dict[str, Any],
     metrics_reg: LoraMetricsRegistry,
+    registry: LoRAAdapterRegistry | None = None,
 ) -> None:
     """Attach /v1/models and /v1/chat/completions endpoints without altering /api/generate."""
+    adapter_lock = asyncio.Lock()
+
+    def _effective_registry() -> LoRAAdapterRegistry | None:
+        if registry is not None:
+            return registry
+        cand = state.get("adapter_registry")
+        return cand if isinstance(cand, LoRAAdapterRegistry) else None
 
     @app.get("/v1/models")
     async def list_models() -> dict[str, Any]:
-        return {
-            "object": "list",
-            "data": [
-                {
-                    "id": DEFAULT_MODEL_ID,
-                    "object": "model",
-                    "created": 1700000000,
-                    "owned_by": "lora-forge",
-                }
-            ],
-        }
+        models: list[dict[str, Any]] = [
+            {
+                "id": DEFAULT_MODEL_ID,
+                "object": "model",
+                "created": 1700000000,
+                "owned_by": "lora-forge",
+            }
+        ]
+        eff_reg = _effective_registry()
+        if eff_reg is not None:
+            for adapter_name in eff_reg.list_adapters():
+                models.append(
+                    {
+                        "id": adapter_name,
+                        "object": "model",
+                        "created": 1700000000,
+                        "owned_by": "lora-forge-adapter",
+                    }
+                )
+        return {"object": "list", "data": models}
 
     @app.post("/v1/chat/completions", response_model=None)
     async def chat_completions(req: ChatCompletionRequest) -> dict[str, Any] | StreamingResponse:
         active_model: NanoLLM = state["model"]
         active_tok: BPETokenizer = state["tokenizer"]
         prompt = _build_prompt(req.messages)
-        text, _, _ = _generate_answer(
-            active_model,
-            active_tok,
-            prompt,
-            max_new_tokens=req.max_tokens,
-            use_cache=req.use_cache,
-        )
+        eff_reg = _effective_registry()
+        use_adapter = eff_reg is not None and req.model in eff_reg.list_adapters()
+        if use_adapter and eff_reg is not None:
+            async with adapter_lock:
+                prev_adapter = eff_reg.active_adapter(active_model)
+                eff_reg.activate(active_model, req.model)
+                try:
+                    text, _, _ = _generate_answer(
+                        active_model,
+                        active_tok,
+                        prompt,
+                        max_new_tokens=req.max_tokens,
+                        use_cache=req.use_cache,
+                    )
+                finally:
+                    if prev_adapter is not None and prev_adapter in eff_reg.list_adapters():
+                        eff_reg.activate(active_model, prev_adapter)
+                    else:
+                        eff_reg.deactivate(active_model)
+        else:
+            text, _, _ = _generate_answer(
+                active_model,
+                active_tok,
+                prompt,
+                max_new_tokens=req.max_tokens,
+                use_cache=req.use_cache,
+            )
         completion_tokens = max(1, len(text.split())) if text.strip() else 0
         prompt_tokens = len(prompt.split())
         metrics_reg.inc_generated_tokens(completion_tokens)

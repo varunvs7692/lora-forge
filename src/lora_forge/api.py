@@ -16,6 +16,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
+from lora_forge.adapter_registry import LoRAAdapterRegistry
 from lora_forge.evals import (
     ExperimentReport,
     _generate_answer,
@@ -119,6 +120,7 @@ def create_app(
     api_key: str | None = None,
     rate_limit_rpm: int | None = None,
     cors_origins: list[str] | None = None,
+    adapter_registry: LoRAAdapterRegistry | None = None,
 ) -> FastAPI:
     """Create FastAPI app holding the trained LoRA-merged NanoLLM and experiment report."""
     eff_origins = (
@@ -131,6 +133,7 @@ def create_app(
         "report": report,
         "model": model,
         "tokenizer": tokenizer,
+        "adapter_registry": adapter_registry,
     }
     eff_key = api_key if api_key is not None else os.environ.get("LORA_API_KEY")
     eff_rpm = (
@@ -228,6 +231,6 @@ def create_app(
             cached["unified_serving"] = rep
         return cached
 
-    register_openai_compat_routes(app, state, metrics_reg)
+    register_openai_compat_routes(app, state, metrics_reg, registry=adapter_registry)
 
     return app
